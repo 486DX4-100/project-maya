@@ -1052,22 +1052,37 @@ struct Worker {
     std::mutex mu;
     std::condition_variable cv;
     std::function<void()> job;
-    bool busy = false, quit = false;
+    std::atomic<bool> has_job{false}, busy{false}, quit{false};
+    // crew_spin_us (runtime knob, default 0 = sleep at once): the thread (and the caller's wait) watch the flags that
+    // long before a futex sleep - a decode window's next job comes a few ms after the last one
+    static bool spin_until(const std::atomic<bool>& f, bool want, const std::atomic<bool>* alt = nullptr) {
+        const int us = knobs().crew_spin_us.load(std::memory_order_relaxed);
+        if (us <= 0) return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (;;) {
+            if (f.load(std::memory_order_acquire) == want || (alt != nullptr && alt->load(std::memory_order_acquire)))
+                return true;
+            if (std::chrono::steady_clock::now() - t0 >= std::chrono::microseconds(us)) return false;
+            for (int k = 0; k < 16; ++k) cpu_relax();
+        }
+    }
     void start() {
         th = std::thread([this] {
             for (;;) {
                 std::function<void()> j;
+                spin_until(has_job, true, &quit);
                 {
                     std::unique_lock<std::mutex> lk(mu);
-                    cv.wait(lk, [&] { return quit || job != nullptr; });
-                    if (quit) return;
+                    cv.wait(lk, [&] { return quit.load() || job != nullptr; });
+                    if (quit.load()) return;
                     j = std::move(job);
                     job = nullptr;
+                    has_job.store(false, std::memory_order_release);
                 }
                 j();
                 {
                     std::lock_guard<std::mutex> lk(mu);
-                    busy = false;
+                    busy.store(false, std::memory_order_release);
                 }
                 cv.notify_all();
             }
@@ -1077,22 +1092,24 @@ struct Worker {
         {
             std::lock_guard<std::mutex> lk(mu);
             job = std::move(f);
-            busy = true;
+            busy.store(true, std::memory_order_release);
+            has_job.store(true, std::memory_order_release);
         }
         cv.notify_all();
     }
     void wait() {
+        spin_until(busy, false);
         std::unique_lock<std::mutex> lk(mu);
-        cv.wait(lk, [&] { return !busy; });
+        cv.wait(lk, [&] { return !busy.load(); });
     }
     bool idle() {
         std::lock_guard<std::mutex> lk(mu);
-        return !busy;
+        return !busy.load();
     }
     void stop() {
         {
             std::lock_guard<std::mutex> lk(mu);
-            quit = true;
+            quit.store(true);
         }
         cv.notify_all();
         if (th.joinable()) th.join();

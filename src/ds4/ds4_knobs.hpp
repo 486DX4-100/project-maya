@@ -25,6 +25,7 @@ struct Knobs {
     std::atomic<int> index_tc{-1};          // index_tc       -1 default, 0/1 (DS4_INDEX_TC)
     std::atomic<int> eg_late{0};            // eg_late        0/1   (DS4_EG_LATE)
     std::atomic<int> hc_mix_rows{0};        // hc_mix_rows    0/1   (DS4_HC_MIX_ROWS)
+    std::atomic<int> crew_spin_us{0};       // crew_spin_us   0..100000 us, spin before a device worker thread sleeps (default 0)
     std::atomic<long long> file_mtime{-1};
 };
 
@@ -48,6 +49,7 @@ inline Knobs& knobs() {
         s.read_rounds = std::max(1, geti("DS4_READ_ROUNDS", 1));
         s.eg_late = geti("DS4_EG_LATE", 0) != 0;
         s.hc_mix_rows = geti("DS4_HC_MIX_ROWS", 0) != 0;
+        s.crew_spin_us = std::max(0, std::min(100000, geti("DS4_CREW_SPIN_US", 0)));
         const char* tc = knob_env("DS4_INDEX_TC");
         s.index_tc = tc == nullptr ? -1 : std::atoi(tc) != 0;
         return true;
@@ -72,6 +74,7 @@ inline bool knob_set(const std::string& key, const std::string& val) {
     else if (key == "read_rounds") k.read_rounds = applied = std::max(1, x);
     else if (key == "eg_late") k.eg_late = applied = x != 0;
     else if (key == "hc_mix_rows") k.hc_mix_rows = applied = x != 0;
+    else if (key == "crew_spin_us") k.crew_spin_us = applied = std::max(0, std::min(100000, x));
     else if (key == "index_tc") k.index_tc = applied = x < 0 ? -1 : x != 0;
     else return false;
     std::fprintf(stderr, "ds4 knob: %s = %d\n", key.c_str(), applied);
