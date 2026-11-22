@@ -2222,6 +2222,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                                        : (size_t) m.feed_unit();
         const int read_rounds = env_count("MAYA_DS4_READ_ROUNDS", kReadRounds);
         const double read_share = std::min(env_count("MAYA_DS4_READ_SHARE", 0), kReadShareMax) / 100.0;
+        // MAYA_DS4_MIXED_PREFILL_CAP=<tokens> (0: off): while an answer runs, a prompt's piece is at most that many tokens
+        // (rounded up to a multiple of 64; never above the usual piece), so the answers' rounds come between smaller pieces
+        // (vLLM's DSV41_MIXED_PREFILL_CAP: max gap 10 -> 5 s).  Alone, a prompt still reads whole.
+        const size_t mixed_cap = (size_t) env_count("MAYA_DS4_MIXED_PREFILL_CAP", 0);
         // the reader's lines posted and taken: one waiting, a prompt read alone yields to it
         std::atomic<long long> lines_posted{0};
         long long lines_taken = 0;
@@ -2832,7 +2836,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             Act* a = read_line.front();
             read_line.pop_front();
             const bool alone = read_line.empty() && !answering;
-            if (!a->done) read_turn(*a, alone ? a->r.ids.size() : read_piece, alone);
+            size_t piece = alone ? a->r.ids.size() : read_piece;
+            if (answering && mixed_cap > 0) piece = std::min(piece, (mixed_cap + 63) / 64 * 64);
+            if (!a->done) read_turn(*a, piece, alone);
             if (a->reading && !a->done) {   // (arrival: the prompt in front keeps its turn, the later ones wait for it)
                 if (read_pieces) read_line.push_back(a);
                 else read_line.push_front(a);
