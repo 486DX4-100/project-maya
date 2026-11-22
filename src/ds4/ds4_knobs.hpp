@@ -23,6 +23,8 @@ struct Knobs {
     std::atomic<int> read_piece{1};         // read_piece     chunks a pipeline stage (MAYA_DS4_READ_PIECE)
     std::atomic<int> read_rounds{1};        // read_rounds    (MAYA_DS4_READ_ROUNDS)
     std::atomic<int> index_tc{-1};          // index_tc       -1 default, 0/1 (DS4_INDEX_TC)
+    std::atomic<int> eg_late{0};            // eg_late        0/1   (DS4_EG_LATE)
+    std::atomic<int> hc_mix_rows{0};        // hc_mix_rows    0/1   (DS4_HC_MIX_ROWS)
     std::atomic<long long> file_mtime{-1};
 };
 
@@ -44,6 +46,8 @@ inline Knobs& knobs() {
         s.read_share = std::max(0, std::min(90, geti("DS4_READ_SHARE", 0)));
         s.read_piece = std::max(1, geti("DS4_READ_PIECE", 1));
         s.read_rounds = std::max(1, geti("DS4_READ_ROUNDS", 1));
+        s.eg_late = geti("DS4_EG_LATE", 0) != 0;
+        s.hc_mix_rows = geti("DS4_HC_MIX_ROWS", 0) != 0;
         const char* tc = knob_env("DS4_INDEX_TC");
         s.index_tc = tc == nullptr ? -1 : std::atoi(tc) != 0;
         return true;
@@ -66,6 +70,8 @@ inline bool knob_set(const std::string& key, const std::string& val) {
     else if (key == "read_share") k.read_share = applied = std::max(0, std::min(90, x));
     else if (key == "read_piece") k.read_piece = applied = std::max(1, x);
     else if (key == "read_rounds") k.read_rounds = applied = std::max(1, x);
+    else if (key == "eg_late") k.eg_late = applied = x != 0;
+    else if (key == "hc_mix_rows") k.hc_mix_rows = applied = x != 0;
     else if (key == "index_tc") k.index_tc = applied = x < 0 ? -1 : x != 0;
     else return false;
     std::fprintf(stderr, "ds4 knob: %s = %d\n", key.c_str(), applied);
