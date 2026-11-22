@@ -202,6 +202,16 @@ struct SetArgs {
 void set_gate_up(const SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh, cudaStream_t s);
 /// y[local row] = down(h[local row]) (F32 rows, ldy floats apart).
 void set_down(const SetArgs& a, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s);
+
+/// The "fat MoE" prefill kernels (src/kernels/cuda/exl3_fat_moe.cu, opt-in): the experts of a set with fat_ge rows or more.
+/// fat_moe_ok: this set's layout is one they take.  fat_gather_gate_up: h2 (ldh == n_ff) = the down input as the fat down
+/// takes it (NOT set_gate_up's h16); scratch: 2 * nrows * n_embd FP16 (nrows = the set's rows, bounds[n_exp] - row0);
+/// max_rows: the most rows of one such expert.  fat_down: y[local row] (F32, ldy) of those experts.  The others'
+/// rows are untouched - the caller runs set_gate_up / set_down with skip_ge = fat_ge for them.
+bool fat_moe_ok(const SetArgs& a);
+bool fat_gather_gate_up(const SetArgs& a, const float* x, int ldx, const int* row_idx, int nrows, uint16_t* h2, int ldh,
+                        uint16_t* scratch, int fat_ge, int max_rows, cudaStream_t s);
+bool fat_down(const SetArgs& a, const uint16_t* h2, int ldh, float* y, int ldy, int fat_ge, int max_rows, cudaStream_t s);
 /// Y[r] = beta Y[r] + (X[r] W) for r < rows: one matrix over FP16 rows (ldx), F32 output rows (ldy).
 void gemm_rows(const Mat& m, const uint16_t* x16, int ldx, int rows, float* y, int ldy, float beta, cudaStream_t s);
 

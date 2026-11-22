@@ -6025,6 +6025,17 @@ struct Model::Impl {
     // multiply (iq::f16_rows), the library's GEMM takes them at its own speed.  DS4_FAT_ROWS=N (default 64; 0: off)
     // takes the experts of N rows or more; the same products, only the sums' order differs
     // (3x V100, Maya-XS: 64 rows +6-8% on 8K / 32K prompts; KL vs the reference 0.276, the stock path 0.285 - the same)
+    // MAYA_DS4_FAT_MOE=1 (default off): EXL3 experts of MAYA_DS4_FAT_THRESHOLD (default 32) rows or more through the fat
+    // MoE kernels (src/kernels/cuda/exl3_fat_moe.cu, MiaAI's, AGPL - local builds).  Returns the threshold, 0: off.
+    static int fat_moe_rows() {
+        static const int n = [] {
+            const char* on = std::getenv("MAYA_DS4_FAT_MOE");
+            if (on == nullptr || std::atoi(on) == 0) return 0;
+            const char* t = std::getenv("MAYA_DS4_FAT_THRESHOLD");
+            return t != nullptr ? std::max(1, std::atoi(t)) : 32;
+        }();
+        return n;
+    }
     static int fat_rows() {
         static const int n = std::getenv("DS4_FAT_ROWS") ? std::max(0, std::atoi(std::getenv("DS4_FAT_ROWS"))) : 64;
         return n;
@@ -7183,8 +7194,36 @@ struct Model::Impl {
                                       d.st, err))
                             return false;
                 } else {
-                    x3::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
-                    x3::set_down(sa, c.h16, FF, c.y, D, d.st);
+                    // MAYA_DS4_FAT_MOE=1: the experts of fat_moe_rows() rows or more (VRAM's only, as the GGUF path above)
+                    // through the fat MoE kernels (exl3_fat_moe.cu: 64-row tiles, cp.async); the rest as always.  Off:
+                    // fat stays empty and the two calls below are the old ones, bit for bit.
+                    int fat_n = 0, fat_max = 0, rest = 0;
+                    if (fat_moe_rows() > 0 && !ringed && sa.mix.n == 0 && x3::fat_moe_ok(sa)) {
+                        for (int i = i0; i < j; ++i) {
+                            const int r = b[i + 1] - b[i];
+                            if (r >= fat_moe_rows()) ++fat_n, fat_max = std::max(fat_max, r);
+                            else rest = std::max(rest, r);
+                        }
+                    }
+                    // (c.y as the gathered FP16 inputs of gate and up - 2 nrows D halves - until set_down writes it)
+                    if (fat_n > 0 && x3::fat_gather_gate_up(sa, c.x, D, c.row_tok + a, nrows, c.h16, FF,
+                                                            reinterpret_cast<uint16_t*>(c.y), fat_moe_rows(), fat_max,
+                                                            d.st)) {
+                        x3::SetArgs sr = sa;   // (the rest: the tiles skip the fat experts)
+                        sr.skip_ge = fat_moe_rows();
+                        sr.max_rows = rest;
+                        if (rest > 0) {
+                            x3::set_gate_up(sr, c.x, D, c.row_tok + a, c.h16, FF, d.st);
+                            x3::set_down(sr, c.h16, FF, c.y, D, d.st);
+                        }
+                        if (!x3::fat_down(sa, c.h16, FF, c.y, D, fat_moe_rows(), fat_max, d.st)) {
+                            err = "the fat MoE kernels' down failed";
+                            return false;
+                        }
+                    } else {
+                        x3::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
+                        x3::set_down(sa, c.h16, FF, c.y, D, d.st);
+                    }
                 }
                 if (dump_y != nullptr && (dump_y_layer < 0 || l.il == dump_y_layer)) {
                     std::vector<int> bb(b + i0, b + j + 1);

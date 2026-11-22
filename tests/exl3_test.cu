@@ -676,7 +676,8 @@ struct ScalarRowsSetting {
     }
 };
 #endif
-void test_set(int k2, int cb, int kd = 0, int first = 37, int last = 70, int row0 = 0, bool bench = false) {
+// fat > 0: the experts of fat rows or more through the fat MoE kernels (exl3_fat_moe.cu), the rest through the tiles
+void test_set(int k2, int cb, int kd = 0, int first = 37, int last = 70, int row0 = 0, bool bench = false, int fat = 0) {
 #if defined(MAYA_USE_HIP)
     ScalarRowsSetting scalar_setting; // reference on the unchanged path, even when a caller opted in
 #endif
@@ -741,8 +742,37 @@ void test_set(int k2, int cb, int kd = 0, int first = 37, int last = 70, int row
     sa.n_embd = E;
     sa.n_ff = F;
     sa.limit = limit;
-    ex::set_gate_up(sa, d_x, E, d_rows, d_h, F, 0);
-    ex::set_down(sa, d_h, F, d_out, E, 0);
+    if (fat > 0) {
+        if (!ex::fat_moe_ok(sa)) {
+            std::printf("  fat MoE: layout not taken (K%s cb%d) - skipped\n", kname3(k2, kd).c_str(), cb);
+            CK(cudaFree(d_blob)); CK(cudaFree(d_x)); CK(cudaFree(d_bounds)); CK(cudaFree(d_rows));
+            CK(cudaFree(h_storage)); CK(cudaFree(y_storage));
+            return;
+        }
+        uint16_t* d_scr = nullptr;
+        CK(cudaMalloc(&d_scr, (size_t) 2 * rows * E * 2 + 32));
+        int fat_max = 0, rest = 0;
+        for (int e = 0; e < 3; ++e) (counts[e] >= fat ? fat_max : rest) = std::max(counts[e] >= fat ? fat_max : rest, counts[e]);
+        ex::SetArgs sr = sa;
+        sr.skip_ge = fat;
+        sr.max_rows = rest;
+        if (fat_max > 0 && !ex::fat_gather_gate_up(sa, d_x, E, d_rows, rows, d_h, F, d_scr, fat, fat_max, 0)) {
+            std::printf("  fat MoE: gate/up refused\n");
+            ++g_fail;
+        }
+        if (rest > 0) {
+            ex::set_gate_up(sr, d_x, E, d_rows, d_h, F, 0);
+            ex::set_down(sr, d_h, F, d_out, E, 0);
+        }
+        if (fat_max > 0 && !ex::fat_down(sa, d_h, F, d_out, E, fat, fat_max, 0)) {
+            std::printf("  fat MoE: down refused\n");
+            ++g_fail;
+        }
+        CK(cudaFree(d_scr));
+    } else {
+        ex::set_gate_up(sa, d_x, E, d_rows, d_h, F, 0);
+        ex::set_down(sa, d_h, F, d_out, E, 0);
+    }
     CK(cudaDeviceSynchronize());
     if (!bench) {
         std::vector<float> ref((size_t) rows * E);
@@ -764,8 +794,9 @@ void test_set(int k2, int cb, int kd = 0, int first = 37, int last = 70, int row
                              ref.data() + (size_t) r * E);
             }
         }
-        close(("set K" + kname3(k2, kd) + " cb" + std::to_string(cb) + " (3 experts, " + std::to_string(rows) + " rows)").c_str(),
-              host_copy(d_out, ref.size()), ref, 3e-3);
+        close(("set K" + kname3(k2, kd) + " cb" + std::to_string(cb) + (fat > 0 ? " fat>=" + std::to_string(fat) : std::string()) +
+               " (3 experts, " + std::to_string(rows) + " rows)").c_str(),
+              host_copy(d_out, ref.size()), ref, fat > 0 ? 2e-2 : 3e-3);   // (fat: FP16 at the input scale and the activation)
     }
 #if defined(MAYA_USE_HIP)
     const auto h8 = host_copy(h_storage, hbytes / 2 + 16);
@@ -2584,6 +2615,18 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--dump-legacy") return dump_legacy(argv[2]);
 #endif
     std::printf("grouped matrix prefill: %s\n", (ex::mma_supported() || ex::prompt_wmma()) ? "enabled" : "disabled");
+#if !defined(STRATA_USE_HIP)
+    if (argc == 2 && std::string(argv[1]) == "--fat") {   // the fat MoE kernels against the reference (run on a free GPU)
+        for (int k2 : {4, 6, 8})
+            for (int fat : {1, 40}) test_set(k2, 2, 0, 37, 70, 0, false, fat);
+        test_set(8, 1, 0, 37, 70, 0, false, 1);
+        test_set(6, 2, 8, 37, 70, 0, false, 1);   // distinct gate/up and down K
+        test_set(6, 2, 8, 130, 65, 17, false, 64);   // several row tiles, row0 17
+        test_set(8, 2, 0, 1, 33, 19, false, 1);
+        std::printf("fat: %s (%d failures, %d launch errors)\n", g_fail ? "FAIL" : "ok", g_fail, ex::launch_errors());
+        return g_fail || ex::launch_errors() ? 1 : 0;
+    }
+#endif
     if (argc == 2 && std::string(argv[1]) == "--prefill-only") {
         for (int k2 = 2; k2 <= 16; k2 += 2)
             for (int cb = 0; cb <= 2; ++cb) test_set(k2, cb);
