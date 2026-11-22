@@ -1238,6 +1238,11 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             print(f"[maya] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
 
 
+# (key, min, max): strata_tune keys the ds4 engine applies to ITSELF until changed again (sticky, process-wide)
+DS4_RUNTIME_KNOBS = (("fat_moe", 0, 1), ("fat_threshold", 1, 100000), ("mixed_prefill_cap", 0, 1000000),
+                     ("read_share", 0, 90), ("read_piece", 1, 64), ("read_rounds", 1, 64), ("index_tc", -1, 1))
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1734,6 +1739,10 @@ class StrataEngine:
             sn = tune.get("spec_n_min")   # ... drafts it keeps whatever their confidence
             if isinstance(sn, int) and not isinstance(sn, bool) and 0 <= sn <= 15:
                 tune_keys += f" spec_n_min={sn}"
+            for k, lo, hi in DS4_RUNTIME_KNOBS:   # the DeepSeek engine's sticky speed knobs (src/ds4/ds4_knobs.hpp)
+                v = tune.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and lo <= v <= hi:
+                    tune_keys += f" {k}={int(v)}"
             tune_keys += glm_dsa_tune.engine_keys(tune)   # GLM-5.3's engine knobs (nothing without them)
         bias = sampling.get("logit_bias")      # {id: bias}, checked by the handler (logit_bias_of)
         bias_key = (" logit_bias=" + ",".join(f"{int(i)}:{float(b):g}" for i, b in sorted(bias.items()))

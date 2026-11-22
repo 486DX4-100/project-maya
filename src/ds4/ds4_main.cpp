@@ -31,6 +31,7 @@
 #include "ds4_gguf.cuh"       // (--pack-info: the types the kernels take, asked of them)
 #include "ds4_iq.cuh"
 #include "ds4_model.hpp"
+#include "ds4_knobs.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_watchdog.hpp"
 #include "maya/core/vram_mark.hpp"
@@ -812,6 +813,7 @@ struct SpanCache {
 };
 
 bool parse_gen(const std::string& line, Req& r, bool geni) {
+    strata::ds4::knob_file_poll();   // (MAYA_DS4_KNOB_FILE, between requests)
     const char* p = line.c_str() + (geni ? 5 : 4);
     char* e = nullptr;
     r.max_new = std::strtoll(p, &e, 10);
@@ -854,6 +856,7 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "think_stop") { for (int x : parse_ids(v)) r.soft_stop.insert(x); }
         else if (k == "think_weak") { for (int x : parse_ids(v)) r.soft_weak.insert(x); }
         else if (k == "think_dig") { for (int x : parse_ids(v)) r.soft_dig.insert(x); }
+        else if (strata::ds4::knob_set(k, v)) {}   // (sticky runtime knobs: fat_moe, fat_threshold, mixed_prefill_cap, read_*, index_tc)
         else if (k == "rid") r.rid = std::atoll(v.c_str());
         else if (k == "ablate") r.ablate = std::atoi(v.c_str()) != 0;
         else if (k == "cold") r.cold = std::atoi(v.c_str()) != 0;
@@ -2327,15 +2330,19 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const int x = v != nullptr ? std::atoi(v) : 0;
             return x > 0 ? x : dflt;
         };
-        const size_t read_piece = m.prompt_chunk() > 0 ? (size_t) m.prompt_chunk() * (size_t) m.pipeline_stages() *
-                                                             (size_t) env_count("MAYA_DS4_READ_PIECE", kReadPieceChunks)
-                                                       : (size_t) m.feed_unit();
-        const int read_rounds = env_count("MAYA_DS4_READ_ROUNDS", kReadRounds);
-        const double read_share = std::min(env_count("MAYA_DS4_READ_SHARE", 0), kReadShareMax) / 100.0;
+        (void) env_count; (void) kReadPieceChunks; (void) kReadRounds; (void) kReadShareMax;
+        // (these four are runtime knobs now - ds4_knobs.hpp, env-initialised, strata_tune-changeable, sticky)
+        const auto read_piece_now = [&]() -> size_t {
+            return m.prompt_chunk() > 0 ? (size_t) m.prompt_chunk() * (size_t) m.pipeline_stages() *
+                                              (size_t) strata::ds4::knobs().read_piece.load()
+                                        : (size_t) m.feed_unit();
+        };
+        const auto read_rounds_now = [&]() { return strata::ds4::knobs().read_rounds.load(); };
+        const auto read_share_now = [&]() { return strata::ds4::knobs().read_share.load() / 100.0; };
         // MAYA_DS4_MIXED_PREFILL_CAP=<tokens> (0: off): while an answer runs, a prompt's piece is at most that many tokens
         // (rounded up to a multiple of 64; never above the usual piece), so the answers' rounds come between smaller pieces
         // (vLLM's DSV41_MIXED_PREFILL_CAP: max gap 10 -> 5 s).  Alone, a prompt still reads whole.
-        const size_t mixed_cap = (size_t) env_count("MAYA_DS4_MIXED_PREFILL_CAP", 0);
+        const auto mixed_cap_now = [&]() { return (size_t) strata::ds4::knobs().mixed_cap.load(); };
         // the reader's lines posted and taken: one waiting, a prompt read alone yields to it
         std::atomic<long long> lines_posted{0};
         long long lines_taken = 0;
@@ -2443,7 +2450,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         };
         // a prompt whole in one piece joins the line ahead of the longer reads, behind the other one-piece prompts: it
         // is through in its turn, so a short question does not wait a round of long reads' pieces
-        const auto one_piece = [&](const Act* a) { return a->r.ids.size() - a->P.done <= read_piece; };
+        const auto one_piece = [&](const Act* a) { return a->r.ids.size() - a->P.done <= read_piece_now(); };
         const auto join_read = [&](Act* a) {
             if (!read_pieces || !one_piece(a)) {   // (arrival: in the order they came)
                 read_line.push_back(a);
@@ -2536,7 +2543,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // (with a share, a prompt whole in one piece next goes after a round: its read is short and its first token
         //  the one waited for - the share is the answers' between a long read's pieces)
         const auto piece_due = [&] {
-            if (read_share <= 0) return rounds >= read_rounds;
+            const double read_share = read_share_now();
+            if (read_share <= 0) return rounds >= read_rounds_now();
             if (rounds > 0 && !read_line.empty() && one_piece(read_line.front())) return true;
             return rounds > 0 && rounds_ms >= piece_ms * read_share / (1.0 - read_share);
         };
@@ -2947,8 +2955,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             Act* a = read_line.front();
             read_line.pop_front();
             const bool alone = read_line.empty() && !answering;
-            size_t piece = alone ? a->r.ids.size() : read_piece;
-            if (answering && mixed_cap > 0) piece = std::min(piece, (mixed_cap + 63) / 64 * 64);
+            size_t piece = alone ? a->r.ids.size() : read_piece_now();
+            if (answering && mixed_cap_now() > 0) piece = std::min(piece, (mixed_cap_now() + 63) / 64 * 64);
             if (!a->done) read_turn(*a, piece, alone, alone);
             if (a->reading && !a->done) {   // (arrival: the prompt in front keeps its turn, the later ones wait for it)
                 if (read_pieces) read_line.push_back(a);

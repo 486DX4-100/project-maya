@@ -1,0 +1,98 @@
+// src/ds4/ds4_knobs.hpp - ds4 speed knobs that can change while the engine runs (no restart).
+// Each starts from its env setting; a request's strata_tune key (serve forwards it as a GEN key) or a line of the
+// knob file (MAYA_DS4_KNOB_FILE, key=value lines, re-read between requests when its mtime changes) sets it.
+// STICKY, process-wide: a value stays until set again; running requests see it from their next piece / launch.
+#pragma once
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <fstream>
+#include <mutex>
+#include <sys/stat.h>
+
+namespace strata::ds4 {
+
+struct Knobs {
+    std::atomic<int> fat_moe{0};            // fat_moe        0/1   (MAYA_DS4_FAT_MOE)
+    std::atomic<int> fat_threshold{32};     // fat_threshold  rows  (MAYA_DS4_FAT_THRESHOLD)
+    std::atomic<int> mixed_cap{0};          // mixed_prefill_cap tokens, 0 off (MAYA_DS4_MIXED_PREFILL_CAP)
+    std::atomic<int> read_share{0};         // read_share     percent 0..90 (MAYA_DS4_READ_SHARE)
+    std::atomic<int> read_piece{1};         // read_piece     chunks a pipeline stage (MAYA_DS4_READ_PIECE)
+    std::atomic<int> read_rounds{1};        // read_rounds    (MAYA_DS4_READ_ROUNDS)
+    std::atomic<int> index_tc{-1};          // index_tc       -1 default, 0/1 (DS4_INDEX_TC)
+    std::atomic<long long> file_mtime{-1};
+};
+
+inline const char* knob_env(const char* name) {   // MAYA_<name>, STRATA_<name>, <name>
+    for (const char* pre : {"MAYA_", "STRATA_", ""}) {
+        const std::string k = std::string(pre) + name;
+        if (const char* v = std::getenv(k.c_str())) return v;
+    }
+    return nullptr;
+}
+
+inline Knobs& knobs() {
+    static Knobs s;
+    static const bool init = [] {
+        auto geti = [](const char* n, int d) { const char* v = knob_env(n); return v ? std::atoi(v) : d; };
+        s.fat_moe = geti("DS4_FAT_MOE", 0) != 0;
+        s.fat_threshold = std::max(1, geti("DS4_FAT_THRESHOLD", 32));
+        s.mixed_cap = std::max(0, geti("DS4_MIXED_PREFILL_CAP", 0));
+        s.read_share = std::max(0, std::min(90, geti("DS4_READ_SHARE", 0)));
+        s.read_piece = std::max(1, geti("DS4_READ_PIECE", 1));
+        s.read_rounds = std::max(1, geti("DS4_READ_ROUNDS", 1));
+        const char* tc = knob_env("DS4_INDEX_TC");
+        s.index_tc = tc == nullptr ? -1 : std::atoi(tc) != 0;
+        return true;
+    }();
+    (void) init;
+    return s;
+}
+
+// the threshold the fat MoE path runs at now (0: off)
+inline int fat_moe_rows_now() { Knobs& k = knobs(); return k.fat_moe.load(std::memory_order_relaxed) ? k.fat_threshold.load(std::memory_order_relaxed) : 0; }
+
+// set one knob by its strata_tune / file name; false: not a knob
+inline bool knob_set(const std::string& key, const std::string& val) {
+    Knobs& k = knobs();
+    const int x = std::atoi(val.c_str());
+    int applied = x;
+    if (key == "fat_moe") k.fat_moe = applied = x != 0;
+    else if (key == "fat_threshold") k.fat_threshold = applied = std::max(1, x);
+    else if (key == "mixed_prefill_cap") k.mixed_cap = applied = std::max(0, x);
+    else if (key == "read_share") k.read_share = applied = std::max(0, std::min(90, x));
+    else if (key == "read_piece") k.read_piece = applied = std::max(1, x);
+    else if (key == "read_rounds") k.read_rounds = applied = std::max(1, x);
+    else if (key == "index_tc") k.index_tc = applied = x < 0 ? -1 : x != 0;
+    else return false;
+    std::fprintf(stderr, "ds4 knob: %s = %d\n", key.c_str(), applied);
+    return true;
+}
+
+// MAYA_DS4_KNOB_FILE: key=value lines ('#' comments); re-read when the mtime changed.  Cheap: one stat.
+inline void knob_file_poll() {
+    static const char* path = std::getenv("MAYA_DS4_KNOB_FILE");
+    if (path == nullptr || !*path) return;
+    struct stat st;
+    if (::stat(path, &st) != 0) return;
+    const long long mt = (long long) st.st_mtim.tv_sec * 1000000000ll + st.st_mtim.tv_nsec;
+    if (knobs().file_mtime.exchange(mt) == mt) return;
+    std::ifstream f(path);
+    std::string line;
+    while (std::getline(f, line)) {
+        const size_t h = line.find('#');
+        if (h != std::string::npos) line.resize(h);
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        auto trim = [](std::string s) {
+            const size_t a = s.find_first_not_of(" \t\r"), b = s.find_last_not_of(" \t\r");
+            return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+        };
+        knob_set(trim(line.substr(0, eq)), trim(line.substr(eq + 1)));
+    }
+}
+
+}  // namespace strata::ds4

@@ -1,6 +1,7 @@
 // src/ds4/ds4_kernels.cu - DeepSeek-V4.1's device kernels (see ds4_kernels.cuh).  No fast math here: the rotary
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
 #include "ds4_kernels.cuh"
+#include "ds4_knobs.hpp"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_pdl.cuh"
 #include "ds4_numerics.cuh"
@@ -4714,18 +4715,15 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
     // HIP: on by default on gfx11 (RDNA 3; gfx12 / RDNA 4 opt-in with DS4_INDEX_TC_GFX12=1; other archs keep the CUDA
     // cores' kernel), DS4_INDEX_TC=0 turns it off.
     // CUDA: opt-in, DS4_INDEX_TC=1 (compute capability 8.0+).
-    static const int tc_env = [] {
-        const char* e = std::getenv("DS4_INDEX_TC");
-        return e == nullptr ? -1 : std::atoi(e) != 0 ? 1 : 0;
-    }();
+    const int tc_env = knobs().index_tc.load(std::memory_order_relaxed);   // (runtime: strata_tune index_tc; -1: unset)
 #if defined(MAYA_USE_HIP)
-    static const bool tc_ok = tc_env != 0;
+    const bool tc_ok = tc_env != 0;
     if (tc_env == 0 && tc && kfmt == kKvFp4p) {
         static std::atomic<bool> said{false};
         if (!said.exchange(true)) std::fprintf(stderr, "ds4: the indexer's scores on the CUDA cores' kernel (DS4_INDEX_TC=0)\n");
     }
 #else
-    static const bool tc_ok = tc_env == 1;
+    const bool tc_ok = tc_env == 1;
 #endif
     if (tc && tc_ok && kfmt == kKvFp4p) {   // (the tensor cores: a block a tile, looping, ~2 blocks an SM)
         static std::atomic<uint64_t> opted{0}, capable{0};   // (capable: compute capability 8.0+, CUDA - mma's int8; gfx11)

@@ -11,6 +11,7 @@
 //   h = post * moe + comb^T h;  pre = f_pre
 // and after the last layer logits = head(rmsnorm(sum_s pre[s] h[s])).
 #include "ds4_model.hpp"
+#include "ds4_knobs.hpp"
 #include "ds4_borrow.hpp"
 #include "ds4_cache_swap.hpp"
 #include "ds4_cpu_exl3.hpp"
@@ -6027,15 +6028,7 @@ struct Model::Impl {
     // (3x V100, Maya-XS: 64 rows +6-8% on 8K / 32K prompts; KL vs the reference 0.276, the stock path 0.285 - the same)
     // MAYA_DS4_FAT_MOE=1 (default off): EXL3 experts of MAYA_DS4_FAT_THRESHOLD (default 32) rows or more through the fat
     // MoE kernels (src/kernels/cuda/exl3_fat_moe.cu, MiaAI's, AGPL - local builds).  Returns the threshold, 0: off.
-    static int fat_moe_rows() {
-        static const int n = [] {
-            const char* on = std::getenv("MAYA_DS4_FAT_MOE");
-            if (on == nullptr || std::atoi(on) == 0) return 0;
-            const char* t = std::getenv("MAYA_DS4_FAT_THRESHOLD");
-            return t != nullptr ? std::max(1, std::atoi(t)) : 32;
-        }();
-        return n;
-    }
+    static int fat_moe_rows() { return fat_moe_rows_now(); }   // (ds4_knobs.hpp: runtime-changeable, strata_tune fat_moe / fat_threshold)
     static int fat_rows() {
         static const int n = std::getenv("DS4_FAT_ROWS") ? std::max(0, std::atoi(std::getenv("DS4_FAT_ROWS"))) : 64;
         return n;
