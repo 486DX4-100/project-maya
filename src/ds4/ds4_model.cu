@@ -1813,7 +1813,9 @@ struct Model::Impl {
     // DS4_HEAD_COLS=<1..16>: a GGUF head's activations a pass (head_share; 8 by default, 4 before)
     int head_cols_gguf = 8;
     bool hc_mix_split_on(bool side, int T) const {
-        return (hc_ms == 2 || (hc_ms == 1 && !side)) && T <= kWin && (2 + g.hc) * g.hc <= 32;
+        const int ms = knobs().hc_mix_split.load(std::memory_order_relaxed);   // (runtime: strata_tune hc_mix_split; -1: DS4_HC_MIX_SPLIT's)
+        const int hm = ms >= 0 ? ms : hc_ms;
+        return (hm == 2 || (hm == 1 && !side)) && T <= kWin && (2 + g.hc) * g.hc <= 32;
     }
     // lookahead: while layer L runs, the device guesses the next layer's picks (its gate on L's FFN input, the same
     // choice) and publishes them with L's routing; the CPU lane asks for the guessed experts it will read from the files
@@ -16392,9 +16394,10 @@ struct Model::Impl {
             return v ? std::max(1, std::atoi(v)) : 100;
         }();
         // the two sleeps' lengths (issue #951): MAYA_DS4_SERVICE_NAP_US (100) and MAYA_DS4_SERVICE_SLEEP_MS (2)
-        static const int kNapUs = maya::platform::idle_sleep_setting(
+        // (runtime: strata_tune service_nap_us / service_sleep_ms, read each idle pass; -1: the env's value above)
+        const int kNapUs0 = maya::platform::idle_sleep_setting(
             ds4_env("DS4_SERVICE_NAP_US"), 100, maya::platform::kIdleNapUsMin, maya::platform::kIdleNapUsMax);
-        static const int kSleepMs = maya::platform::idle_sleep_setting(
+        const int kSleepMs0 = maya::platform::idle_sleep_setting(
             ds4_env("DS4_SERVICE_SLEEP_MS"), 2, maya::platform::kIdleSleepMsMin, maya::platform::kIdleSleepMsMax);
         maya::platform::IdleGate& gate = maya::platform::idle_gate();
         uint64_t gate_seen = 0;
@@ -16421,9 +16424,11 @@ struct Model::Impl {
                             last = std::chrono::steady_clock::now();
                         }
                     } else if (quiet > std::chrono::milliseconds(10 * (int64_t) kIdleMs)) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(kSleepMs));
+                        const int kv = knobs().service_sleep_ms.load(std::memory_order_relaxed);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(kv >= 0 ? kv : kSleepMs0));
                     } else {
-                        std::this_thread::sleep_for(std::chrono::microseconds(kNapUs));
+                        const int kv = knobs().service_nap_us.load(std::memory_order_relaxed);
+                        std::this_thread::sleep_for(std::chrono::microseconds(kv >= 0 ? kv : kNapUs0));
                     }
                     continue;
                 }
@@ -21717,13 +21722,7 @@ struct Model::Impl {
     // a set of experts or a GEMM takes go by its row count (a few rows' experts on the light int8 kernel, the library
     // GEMMs by row buckets), so the bits move a little as with the single cut against none (Radeon 8065S, Maya-XS:
     // the same tokens at 2K-32K, the first token's top-5 log-probs within ~0.1)
-    static bool cone_on() {
-        static const bool on = [] {
-            const char* v = std::getenv("DS4_YOCO_CONE");
-            return v != nullptr && std::atoi(v) != 0;
-        }();
-        return on;
-    }
+    static bool cone_on() { return knobs().yoco_cone.load(std::memory_order_relaxed) != 0; }   // (runtime: strata_tune yoco_cone; read when a prompt's plan is made)
     // the chunk and row a plan's layer il (from fp.skip on) starts at
     static void plan_cut(const FeedPlan& fp, int il, int& k, int& r) {
         if (fp.cone.empty()) {

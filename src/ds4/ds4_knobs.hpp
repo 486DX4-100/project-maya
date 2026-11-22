@@ -12,6 +12,7 @@
 #include <fstream>
 #include <mutex>
 #include <sys/stat.h>
+#include "strata/platform/idle_gate.hpp"
 
 namespace strata::ds4 {
 
@@ -26,6 +27,10 @@ struct Knobs {
     std::atomic<int> eg_late{0};            // eg_late        0/1   (DS4_EG_LATE)
     std::atomic<int> hc_mix_rows{0};        // hc_mix_rows    0/1   (DS4_HC_MIX_ROWS)
     std::atomic<int> crew_spin_us{0};       // crew_spin_us   0..100000 us, spin before a device worker thread sleeps (default 0)
+    std::atomic<int> service_nap_us{-1};    // service_nap_us   CPU expert service thread's idle nap, us; -1 = env/default (MAYA_DS4_SERVICE_NAP_US)
+    std::atomic<int> service_sleep_ms{-1};  // service_sleep_ms its deep idle sleep, ms; -1 = env/default (MAYA_DS4_SERVICE_SLEEP_MS)
+    std::atomic<int> hc_mix_split{-1};      // hc_mix_split   0/1/2, -1 = the load-time DS4_HC_MIX_SPLIT
+    std::atomic<int> yoco_cone{0};          // yoco_cone      0/1   (DS4_YOCO_CONE; a prompt's plan)
     std::atomic<long long> file_mtime{-1};
 };
 
@@ -50,6 +55,7 @@ inline Knobs& knobs() {
         s.eg_late = geti("DS4_EG_LATE", 0) != 0;
         s.hc_mix_rows = geti("DS4_HC_MIX_ROWS", 0) != 0;
         s.crew_spin_us = std::max(0, std::min(100000, geti("DS4_CREW_SPIN_US", 0)));
+        s.yoco_cone = geti("DS4_YOCO_CONE", 0) != 0;
         const char* tc = knob_env("DS4_INDEX_TC");
         s.index_tc = tc == nullptr ? -1 : std::atoi(tc) != 0;
         return true;
@@ -75,6 +81,10 @@ inline bool knob_set(const std::string& key, const std::string& val) {
     else if (key == "eg_late") k.eg_late = applied = x != 0;
     else if (key == "hc_mix_rows") k.hc_mix_rows = applied = x != 0;
     else if (key == "crew_spin_us") k.crew_spin_us = applied = std::max(0, std::min(100000, x));
+    else if (key == "service_nap_us") k.service_nap_us = applied = x < 0 ? -1 : std::max(strata::platform::kIdleNapUsMin, std::min(strata::platform::kIdleNapUsMax, x));
+    else if (key == "service_sleep_ms") k.service_sleep_ms = applied = x < 0 ? -1 : std::max(strata::platform::kIdleSleepMsMin, std::min(strata::platform::kIdleSleepMsMax, x));
+    else if (key == "hc_mix_split") k.hc_mix_split = applied = x < 0 ? -1 : std::min(2, x);
+    else if (key == "yoco_cone") k.yoco_cone = applied = x != 0;
     else if (key == "index_tc") k.index_tc = applied = x < 0 ? -1 : x != 0;
     else return false;
     std::fprintf(stderr, "ds4 knob: %s = %d\n", key.c_str(), applied);
