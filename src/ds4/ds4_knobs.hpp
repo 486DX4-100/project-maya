@@ -31,6 +31,12 @@ struct Knobs {
     std::atomic<int> service_sleep_ms{-1};  // service_sleep_ms its deep idle sleep, ms; -1 = env/default (MAYA_DS4_SERVICE_SLEEP_MS)
     std::atomic<int> hc_mix_split{-1};      // hc_mix_split   0/1/2, -1 = the load-time DS4_HC_MIX_SPLIT
     std::atomic<int> yoco_cone{0};          // yoco_cone      0/1   (DS4_YOCO_CONE; a prompt's plan)
+    // the expert cache's copy waits (cache swap threads, recent-slot fill thread: a held copy waits for its group's turn,
+    // copy_open): 50 us polls for idle_backoff_ms (0 = always, the old behaviour), then idle_nap_us, and after 10x
+    // idle_backoff_ms idle_sleep_ms - a window's end wakes them at once
+    std::atomic<int> idle_backoff_ms{20};   // idle_backoff_ms 0..60000 (MAYA_DS4_IDLE_BACKOFF_MS)
+    std::atomic<int> idle_nap_us{1000};     // idle_nap_us    50..100000 (MAYA_DS4_IDLE_NAP_US)
+    std::atomic<int> idle_sleep_ms{20};     // idle_sleep_ms  1..1000 (MAYA_DS4_IDLE_SLEEP_MS)
     std::atomic<long long> file_mtime{-1};
 };
 
@@ -56,6 +62,9 @@ inline Knobs& knobs() {
         s.hc_mix_rows = geti("DS4_HC_MIX_ROWS", 0) != 0;
         s.crew_spin_us = std::max(0, std::min(100000, geti("DS4_CREW_SPIN_US", 0)));
         s.yoco_cone = geti("DS4_YOCO_CONE", 0) != 0;
+        s.idle_backoff_ms = std::max(0, std::min(60000, geti("DS4_IDLE_BACKOFF_MS", 20)));
+        s.idle_nap_us = std::max(50, std::min(100000, geti("DS4_IDLE_NAP_US", 1000)));
+        s.idle_sleep_ms = std::max(1, std::min(1000, geti("DS4_IDLE_SLEEP_MS", 20)));
         const char* tc = knob_env("DS4_INDEX_TC");
         s.index_tc = tc == nullptr ? -1 : std::atoi(tc) != 0;
         return true;
@@ -83,6 +92,9 @@ inline bool knob_set(const std::string& key, const std::string& val) {
     else if (key == "crew_spin_us") k.crew_spin_us = applied = std::max(0, std::min(100000, x));
     else if (key == "service_nap_us") k.service_nap_us = applied = x < 0 ? -1 : std::max(strata::platform::kIdleNapUsMin, std::min(strata::platform::kIdleNapUsMax, x));
     else if (key == "service_sleep_ms") k.service_sleep_ms = applied = x < 0 ? -1 : std::max(strata::platform::kIdleSleepMsMin, std::min(strata::platform::kIdleSleepMsMax, x));
+    else if (key == "idle_backoff_ms") k.idle_backoff_ms = applied = std::max(0, std::min(60000, x));
+    else if (key == "idle_nap_us") k.idle_nap_us = applied = std::max(50, std::min(100000, x));
+    else if (key == "idle_sleep_ms") k.idle_sleep_ms = applied = std::max(1, std::min(1000, x));
     else if (key == "hc_mix_split") k.hc_mix_split = applied = x < 0 ? -1 : std::min(2, x);
     else if (key == "yoco_cone") k.yoco_cone = applied = x != 0;
     else if (key == "index_tc") k.index_tc = applied = x < 0 ? -1 : x != 0;

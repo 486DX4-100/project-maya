@@ -2189,6 +2189,44 @@ struct Model::Impl {
         const unsigned iw = idle_win[(size_t) di].load(std::memory_order_acquire);
         return (int) (iw - w) > 0 && (int) (iw - win_now.load(std::memory_order_acquire)) >= 0;
     }
+    // Idle back-off of the waits for copy_open (a swap thread's off_turn, rc_loop's held fills).  With no window running a
+    // non-head group's turn never opens, and 50 us polls kept a core ~9% busy a thread for good.  Staged by the time
+    // waited: base_us polls for idle_backoff_ms, then idle_nap_us, after 10x that idle_sleep_ms.  The nap is a wait on
+    // this gate, which whatever can open a copy (a device's turn over, a new window, copy_flush) pokes: the sleep ends
+    // at once.  The epoch is read before the look at copy_open, so a poke between the look and the nap is not lost.
+    struct CopyGate {
+        std::atomic<uint64_t> epoch_{0};
+        std::atomic<int> sleepers_{0};
+        std::mutex mu_;
+        std::condition_variable cv_;
+        uint64_t epoch() const { return epoch_.load(std::memory_order_seq_cst); }
+        void poke() {
+            epoch_.fetch_add(1, std::memory_order_seq_cst);
+            if (sleepers_.load(std::memory_order_seq_cst) > 0) {
+                std::lock_guard<std::mutex> lk(mu_);
+                cv_.notify_all();
+            }
+        }
+        void nap(uint64_t seen, int us) {
+            sleepers_.fetch_add(1, std::memory_order_seq_cst);
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait_for(lk, std::chrono::microseconds(us),
+                             [&] { return epoch_.load(std::memory_order_seq_cst) != seen; });
+            }
+            sleepers_.fetch_sub(1, std::memory_order_seq_cst);
+        }
+    } copy_gate;
+    void copy_nap(uint64_t seen, double waited_ms, int base_us) {
+        const Knobs& k = knobs();
+        const int bo = k.idle_backoff_ms.load(std::memory_order_relaxed);
+        if (bo <= 0 || waited_ms < (double) bo) {
+            std::this_thread::sleep_for(std::chrono::microseconds(base_us));
+            return;
+        }
+        copy_gate.nap(seen, waited_ms < 10.0 * bo ? k.idle_nap_us.load(std::memory_order_relaxed)
+                                                  : k.idle_sleep_ms.load(std::memory_order_relaxed) * 1000);
+    }
     void copy_after_idle(int di, cudaStream_t cs) {   // (di's device current)
         if (!idle_ev.empty()) cudaStreamWaitEvent(cs, idle_ev[(size_t) di], 0);
     }
@@ -11278,7 +11316,7 @@ struct Model::Impl {
             ~Unflush() { f.store(false, std::memory_order_release); }
         } unflush_{copy_flush};
         const bool rc = rc_in_tail();   // (recent slots: under the room too - as borrow_begin)
-        if (x3 || rc) copy_flush.store(true, std::memory_order_release);
+        if (x3 || rc) { copy_flush.store(true, std::memory_order_release); copy_gate.poke(); }
         cache_drain();
         if (ln_one || ln_land || x3 || rc) rc_drain(x3 || rc);
         const size_t b0 = (d.tail_bytes - need) & ~(size_t) 255;
@@ -12427,9 +12465,12 @@ struct Model::Impl {
                 continue;
             }
             auto off_turn = [&](int di, cudaStream_t cs) {   // (false: quitting)
-                while (!copy_open(di, sw.win)) {
+                const double tw = now_ms();
+                for (;;) {
+                    const uint64_t seen = copy_gate.epoch();
+                    if (copy_open(di, sw.win)) break;
                     if (quit.load()) return false;
-                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    copy_nap(seen, now_ms() - tw, 50);
                 }
                 copy_after_idle(di, cs);
                 return true;
@@ -12578,6 +12619,7 @@ struct Model::Impl {
         std::vector<RcJob> fly;     // issued, not yet done
         std::deque<RcJob> held;     // waiting for their group's turn to end (copy_open)
         std::string err;
+        double progress_ms = now_ms();   // (the last time a fill moved on: the idle back-off's clock)
         for (;;) {
             {
                 std::unique_lock<std::mutex> lk(rc_mu);
@@ -12586,6 +12628,9 @@ struct Model::Impl {
                 for (const RcJob& j : rc_q) held.push_back(j);
                 rc_q.clear();
             }
+            const uint64_t gate_seen = copy_gate.epoch();   // (before the look at copy_open)
+            const size_t n_before = held.size() + fly.size();
+            if (n_before == 0) progress_ms = now_ms();
             for (size_t i = 0; i < held.size();) {
                 const RcJob j = held[i];
                 Layer& l = L[(size_t) j.layer];
@@ -12648,7 +12693,11 @@ struct Model::Impl {
                 } else
                     ++i;
             }
-            if (!fly.empty() || !held.empty()) std::this_thread::sleep_for(std::chrono::microseconds(held.empty() ? 200 : 50));
+            if (held.size() + fly.size() != n_before) progress_ms = now_ms();   // (a fill issued or marked done)
+            if (!fly.empty() || !held.empty()) {
+                if (held.empty() || !fly.empty()) std::this_thread::sleep_for(std::chrono::microseconds(held.empty() ? 200 : 50));
+                else copy_nap(gate_seen, now_ms() - progress_ms, 50);   // (only held fills: they wait for a turn)
+            }
         }
     }
 
@@ -20969,7 +21018,7 @@ struct Model::Impl {
             ~Unflush() { f.store(false, std::memory_order_release); }
         } unflush_{copy_flush};
         const bool rc = rc_in_tail();   // (recent slots: under the buffers too - every fill done and mapped first)
-        if (x3 || rc) copy_flush.store(true, std::memory_order_release);   // (the drains wait on held swaps and fills)
+        if (x3 || rc) { copy_flush.store(true, std::memory_order_release); copy_gate.poke(); }   // (the drains wait on held swaps and fills)
         cache_drain();
         if (ln_one || ln_land || x3 || rc) rc_drain(x3 || rc);   // (none: v1.1.27's path, no wait)
         bool tp = false;   // (DS4_TP_BORROW: a group's layer keeps the fewest of its members' slots - from all of them)
@@ -22691,6 +22740,7 @@ struct Model::Impl {
     bool forward_par(int64_t p0, int T, std::string& err) {
         wplan.win = ++win_seq;
         win_now.store(wplan.win, std::memory_order_release);
+        copy_gate.poke();
         std::vector<std::string> errs(devs.size());
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, p0, T, &errs] {
@@ -22792,12 +22842,14 @@ struct Model::Impl {
             if (last && il + 1 < g.nl && d.grp == back_grp && !idle_ev.empty()) {   // (idle until the group between is through)
                 CK(cudaEventRecord(idle_ev[(size_t) di], s));
                 idle_win[(size_t) di].store(wp.win, std::memory_order_release);
+                copy_gate.poke();
             }
         }
         if (d.grp == devs[(size_t) head_dev].grp && !away(g.nl - 1) && !head_rows_dev(di, T, err)) return false;
         if (!idle_ev.empty() && d.grp != back_grp) {   // (its turn over: the expert cache's copies from here, copy_open)
             CK(cudaEventRecord(idle_ev[(size_t) di], s));
             idle_win[(size_t) di].store(wp.win, std::memory_order_release);
+            copy_gate.poke();
         }
         return true;
     }
