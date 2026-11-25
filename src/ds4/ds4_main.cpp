@@ -813,7 +813,7 @@ struct SpanCache {
 };
 
 bool parse_gen(const std::string& line, Req& r, bool geni) {
-    strata::ds4::knob_file_poll();   // (MAYA_DS4_KNOB_FILE, between requests)
+    maya::ds4::knob_file_poll();   // (MAYA_DS4_KNOB_FILE, between requests)
     const char* p = line.c_str() + (geni ? 5 : 4);
     char* e = nullptr;
     r.max_new = std::strtoll(p, &e, 10);
@@ -856,7 +856,7 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "think_stop") { for (int x : parse_ids(v)) r.soft_stop.insert(x); }
         else if (k == "think_weak") { for (int x : parse_ids(v)) r.soft_weak.insert(x); }
         else if (k == "think_dig") { for (int x : parse_ids(v)) r.soft_dig.insert(x); }
-        else if (strata::ds4::knob_set(k, v)) {}   // (sticky runtime knobs: fat_moe, fat_threshold, mixed_prefill_cap, read_*, index_tc)
+        else if (maya::ds4::knob_set(k, v)) {}   // (sticky runtime knobs: fat_moe, fat_threshold, mixed_prefill_cap, read_*, index_tc)
         else if (k == "rid") r.rid = std::atoll(v.c_str());
         else if (k == "ablate") r.ablate = std::atoi(v.c_str()) != 0;
         else if (k == "cold") r.cold = std::atoi(v.c_str()) != 0;
@@ -2334,15 +2334,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // (these four are runtime knobs now - ds4_knobs.hpp, env-initialised, strata_tune-changeable, sticky)
         const auto read_piece_now = [&]() -> size_t {
             return m.prompt_chunk() > 0 ? (size_t) m.prompt_chunk() * (size_t) m.pipeline_stages() *
-                                              (size_t) strata::ds4::knobs().read_piece.load()
+                                              (size_t) maya::ds4::knobs().read_piece.load()
                                         : (size_t) m.feed_unit();
         };
-        const auto read_rounds_now = [&]() { return strata::ds4::knobs().read_rounds.load(); };
-        const auto read_share_now = [&]() { return strata::ds4::knobs().read_share.load() / 100.0; };
+        const auto read_rounds_now = [&]() { return maya::ds4::knobs().read_rounds.load(); };
+        const auto read_share_now = [&]() { return maya::ds4::knobs().read_share.load() / 100.0; };
         // MAYA_DS4_MIXED_PREFILL_CAP=<tokens> (0: off): while an answer runs, a prompt's piece is at most that many tokens
         // (rounded up to a multiple of 64; never above the usual piece), so the answers' rounds come between smaller pieces
         // (vLLM's DSV41_MIXED_PREFILL_CAP: max gap 10 -> 5 s).  Alone, a prompt still reads whole.
-        const auto mixed_cap_now = [&]() { return (size_t) strata::ds4::knobs().mixed_cap.load(); };
+        const auto mixed_cap_now = [&]() { return (size_t) maya::ds4::knobs().mixed_cap.load(); };
         // the reader's lines posted and taken: one waiting, a prompt read alone yields to it
         std::atomic<long long> lines_posted{0};
         long long lines_taken = 0;

@@ -15,7 +15,7 @@
 //   fat_down     : y[row] = H(h2 W_d) svh_d                         (F32 rows; the route weight stays the combine's)
 //
 // Only the experts of at least `fat_ge` rows run here (the rest: the tc:: kernels with SetArgs-style skip).
-#include "strata/kernels/exl3.hpp"
+#include "maya/kernels/exl3.hpp"
 
 #include <cuda_runtime.h>
 
@@ -28,7 +28,7 @@
 #include <cuda_fp16.h>
 #endif
 
-namespace strata::kernels::exl3 {
+namespace maya::kernels::exl3 {
 
 #if defined(MAYA_USE_HIP) || !defined(__CUDACC__)
 
@@ -586,4 +586,4 @@ bool fat_down(const SetArgs& sa, const uint16_t* h2, int ldh, float* y, int ldy,
 
 #endif  // CUDA
 
-}  // namespace strata::kernels::exl3
+}  // namespace maya::kernels::exl3

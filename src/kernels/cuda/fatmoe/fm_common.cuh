@@ -1,6 +1,6 @@
 // Shared device helpers of the "fat MoE" prefill kernels (exl3_fat_moe.cu).
 // Derived from MiaAI-Lab/DeepSeek-v4.1-Flash-EXL3-2x-DGX-Sparks (overlay/e3v2, AGPL-3.0) and exllamav3 (MIT).
-// Included inside namespace strata::kernels::exl3::fatmoe: the helpers keep their exllamav3 names.
+// Included inside namespace maya::kernels::exl3::fatmoe: the helpers keep their exllamav3 names.
 #pragma once
 
 typedef struct __align__(8) half4 {

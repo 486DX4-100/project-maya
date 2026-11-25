@@ -12,9 +12,9 @@
 #include <fstream>
 #include <mutex>
 #include <sys/stat.h>
-#include "strata/platform/idle_gate.hpp"
+#include "maya/platform/idle_gate.hpp"
 
-namespace strata::ds4 {
+namespace maya::ds4 {
 
 struct Knobs {
     std::atomic<int> fat_moe{0};            // fat_moe        0/1   (MAYA_DS4_FAT_MOE)
@@ -90,8 +90,8 @@ inline bool knob_set(const std::string& key, const std::string& val) {
     else if (key == "eg_late") k.eg_late = applied = x != 0;
     else if (key == "hc_mix_rows") k.hc_mix_rows = applied = x != 0;
     else if (key == "crew_spin_us") k.crew_spin_us = applied = std::max(0, std::min(100000, x));
-    else if (key == "service_nap_us") k.service_nap_us = applied = x < 0 ? -1 : std::max(strata::platform::kIdleNapUsMin, std::min(strata::platform::kIdleNapUsMax, x));
-    else if (key == "service_sleep_ms") k.service_sleep_ms = applied = x < 0 ? -1 : std::max(strata::platform::kIdleSleepMsMin, std::min(strata::platform::kIdleSleepMsMax, x));
+    else if (key == "service_nap_us") k.service_nap_us = applied = x < 0 ? -1 : std::max(maya::platform::kIdleNapUsMin, std::min(maya::platform::kIdleNapUsMax, x));
+    else if (key == "service_sleep_ms") k.service_sleep_ms = applied = x < 0 ? -1 : std::max(maya::platform::kIdleSleepMsMin, std::min(maya::platform::kIdleSleepMsMax, x));
     else if (key == "idle_backoff_ms") k.idle_backoff_ms = applied = std::max(0, std::min(60000, x));
     else if (key == "idle_nap_us") k.idle_nap_us = applied = std::max(50, std::min(100000, x));
     else if (key == "idle_sleep_ms") k.idle_sleep_ms = applied = std::max(1, std::min(1000, x));
@@ -126,4 +126,4 @@ inline void knob_file_poll() {
     }
 }
 
-}  // namespace strata::ds4
+}  // namespace maya::ds4
