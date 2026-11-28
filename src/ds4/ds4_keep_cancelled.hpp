@@ -1,5 +1,5 @@
 // src/ds4/ds4_keep_cancelled.hpp - maya-ds4: a prompt read that a STOP ends keeps what it read
-// (MAYA_DS4_KEEP_CANCELLED, on by default; 0: the state goes back to where the read started, as before).
+// (MAYA_DS4_KEEP_CANCELLED, opt-in in this tree, off by default; 1 turns it on; off: the state goes back to where the read started, as before).
 //
 // A client that gives up on a long read (a proxy or an agent with a timeout) and sends the same prompt again found
 // the conversation back where the stopped read began, and read the whole prompt again - and again, if it gave up at

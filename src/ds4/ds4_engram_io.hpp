@@ -197,6 +197,24 @@ public:
     void start(const std::vector<std::string>& paths, int threads, std::vector<char> direct = {}) {
         paths_ = paths;
         direct_ = std::move(direct);
+#if !defined(_WIN32)
+        // DS4_EG_MADV (MAYA_DS4_EG_MADV too): 0 off (default); 1 = POSIX_FADV_RANDOM on the readers' descriptors (no
+        // readahead round a ~1-2 KB row); 2 = RANDOM plus POSIX_FADV_WILLNEED for the rows of a batch before they are
+        // read (the kernel starts the reads side by side).  ds4 reads Engram rows with pread, not through an mmap, so
+        // this is the fadvise form of the Hy4 engine's MADV_RANDOM / MADV_WILLNEED (f5794c2f, 8e826ffd, 4b23d2a8).
+        // The same rows, the same bits.
+        {
+            const char* v = std::getenv("MAYA_DS4_EG_MADV");
+            if (v == nullptr) v = std::getenv("DS4_EG_MADV");
+            madv_ = v != nullptr ? std::min(2, std::max(0, std::atoi(v))) : 0;
+        }
+        if (madv_ >= 2)
+            for (const std::string& pth : paths_) {
+                const os::fd_t f = os::open_ro(pth);
+                if (f != os::kBadFd) (void) posix_fadvise((int) f, 0, 0, POSIX_FADV_RANDOM);
+                adv_fds_.push_back(f);
+            }
+#endif
         for (int i = 0; i < threads; ++i) th_.emplace_back([this] { loop(); });
     }
     void stop() {
@@ -207,6 +225,8 @@ public:
         cv_.notify_all();
         for (auto& t : th_) t.join();
         th_.clear();
+        for (os::fd_t f : adv_fds_) os::close_fd(f);
+        adv_fds_.clear();
         if (check_n_.load() > 0)
             std::fprintf(stderr, "ds4 Engram check (DS4_EG_CHECK): %lld rows read unbuffered, %lld differed from a buffered read\n",
                          (long long) check_n_.load(), (long long) check_bad_.load());
@@ -225,6 +245,10 @@ public:
         if (n == 0) return;
         // a token's rows one job each; a prompt chunk's in runs (fewer trips through the queue's lock)
         const int step = std::max(1, std::min(32, n / (int) (th_.size() * 4)));
+        // DS4_EG_MADV=2: a window's rows (a token's, a small chunk's) asked for at once, here, before the jobs queue -
+        // the earliest the rows are known; a big chunk's rows are asked for by its jobs' threads, a run at a time
+        const bool adv = madv_ >= 2 && !ram_only_ && n <= 8192;
+        if (adv) willneed(b, 0, n);
         int jobs = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -234,6 +258,7 @@ public:
                 j.b = &b;
                 j.i0 = i;
                 j.i1 = std::min(n, i + step);
+                j.advised = adv;
                 q.push_back(std::move(j));
             }
         }
@@ -424,6 +449,20 @@ private:
         }
         return false;
     }
+    // reads [i0, i1)'s pages asked for (POSIX_FADV_WILLNEED): the reads are begun side by side, not one after another
+    void willneed(const EgBatch& b, int i0, int i1) const {
+#if !defined(_WIN32)
+        for (int i = i0; i < i1; ++i) {
+            const EgRead& r = b.reads[(size_t) i];
+            if (r.file >= 0 && (size_t) r.file < adv_fds_.size() && adv_fds_[(size_t) r.file] != os::kBadFd)
+                (void) posix_fadvise((int) adv_fds_[(size_t) r.file], (off_t) r.off, (off_t) r.n, POSIX_FADV_WILLNEED);
+            if (r.n2 != 0 && r.file2 >= 0 && (size_t) r.file2 < adv_fds_.size() && adv_fds_[(size_t) r.file2] != os::kBadFd)
+                (void) posix_fadvise((int) adv_fds_[(size_t) r.file2], (off_t) r.off2, (off_t) r.n2, POSIX_FADV_WILLNEED);
+        }
+#else
+        (void) b, (void) i0, (void) i1;
+#endif
+    }
     void loop() {
         std::vector<os::fd_t> fds(paths_.size(), os::kBadFd);   // this thread's own handles, opened on first use
         std::vector<os::fd_t> ufds(paths_.size(), os::kBadFd);  // (and its unbuffered ones)
@@ -445,6 +484,7 @@ private:
                 read_zone(fds, ufds, buf, b, job);
                 done = (int) job.rows.size();
             } else {
+                if (madv_ >= 2 && !job.advised && !ram_only_) willneed(b, job.i0, job.i1);
                 for (int i = job.i0; i < job.i1; ++i) b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf) ? 1 : 0;
                 done = job.i1 - job.i0;
             }
@@ -505,11 +545,12 @@ private:
                 // reader's descriptors.  A row is ~1-2 KB at a hashed offset, so a buffered read's readahead window is
                 // mostly waste that can push the CPU lane's experts out of the page cache (a 2x MI50 box with 62 GiB,
                 // #505); on a V100 with 61 GB it made 2K-8K prompts 3-4% slower, so it stays off unless asked for
-                static const bool eg_random = [] {
+                static const bool eg_random_env = [] {
                     const char* v = std::getenv("MAYA_DS4_EG_RANDOM");
                     if (v == nullptr) v = std::getenv("DS4_EG_RANDOM");
                     return v != nullptr && std::atoi(v) != 0;
                 }();
+                const bool eg_random = eg_random_env || madv_ >= 1;
                 if (eg_random && fds[(size_t) file] != os::kBadFd) (void) posix_fadvise(fds[(size_t) file], 0, 0, POSIX_FADV_RANDOM);
 #endif
             }
@@ -538,12 +579,15 @@ private:
 public:
     std::atomic<int64_t> check_n_{0}, check_bad_{0};   // (DS4_EG_CHECK: rows compared, rows that differed)
     std::vector<std::thread> th_;
+    int madv_ = 0;                    // DS4_EG_MADV (0 off, 1 RANDOM, 2 RANDOM + WILLNEED)
+    std::vector<os::fd_t> adv_fds_;   // (mode 2: one descriptor a file for the WILLNEED calls)
     std::mutex mu_;
     std::condition_variable cv_;
     struct Job {
         EgBatch* b = nullptr;
         int i0 = 0, i1 = 0;   // reads [i0, i1)
         bool zone = false;
+        bool advised = false;   // (DS4_EG_MADV=2: its rows' pages already asked for)
         uint64_t off = 0;
         uint32_t n = 0;       // aligned read span
         uint32_t need = 0;    // actual payload extent (may be shorter at the file's tail)

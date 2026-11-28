@@ -958,11 +958,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     unsigned long long counter = 0;
     long long log_req = 0;   // (DS4_ROUND_LOG's tags)
     std::vector<Pic> held;   // the pictures the state holds (start, hash, span)
-    // a prompt read a STOP ends keeps what it read (ds4_keep_cancelled.hpp; MAYA_DS4_KEEP_CANCELLED=0: the state goes
-    // back to where the read started, as before): the bound conversation's part-way state
+    // a prompt read a STOP ends keeps what it read (ds4_keep_cancelled.hpp; MAYA_DS4_KEEP_CANCELLED=1 turns it on - in this
+    // tree it is opt-in, off by default: the state goes back to where the read started, as before): the bound conversation's part-way state
     static const bool keep_cancelled = [] {
         const char* v = ds4_env("DS4_KEEP_CANCELLED");
-        return v == nullptr || std::atoi(v) != 0;
+        return v != nullptr && std::atoi(v) != 0;   // (opt-in here)
     }();
     maya::ds4::PartWay partway;
     // a request that leaves a GPU's state unknown - a layer GPU's context took a fault inside a kernel (an illegal

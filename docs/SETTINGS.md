@@ -2154,6 +2154,7 @@ unit cannot fit the estimate, the ordinary read path is used instead.
 | --- | --- | --- |
 | `DS4_ENGRAM_PREFETCH` | `0` | `1`: enable one-GPU prompt read-ahead; `0`: the existing prompt/decode behavior |
 | `DS4_ENGRAM_PREFETCH_CHUNKS` | `-1` | `-1`: automatic cache-budgeted whole/bounded planning; `0`: explicit whole-prompt look-ahead, allowed up to actual row capacity; a positive value fixes look-ahead to that many compute chunks |
+| `MAYA_DS4_EG_MADV` (or `DS4_EG_MADV`) | off (0) | Linux, DeepSeek Engram reads (pread through the page cache, not an mmap): `1` = POSIX_FADV_RANDOM on the readers' files (as `MAYA_DS4_EG_RANDOM`); `2` = that plus POSIX_FADV_WILLNEED for the rows of a batch before they are read, so a cold table's reads start side by side. Same rows, same bits |
 | `MAYA_DS4_EG_RANDOM` | off (0) | Linux: `1` turns the kernel's readahead off on the Engram reader's files (its rows are small reads at hashed offsets, so a readahead window is mostly bytes no one asked for, which can push the CPU lane's experts out of the page cache on a PC short of RAM). Off by default: where the page cache has room it made prompts a few percent slower |
 | `DS4_EG_ZONE_KB` | `0` | maximum read-zone span in KiB (capped at 64 MiB); `0`: ordinary row reads. `4096` was validated on Windows with an NVMe Engram file; other storage may prefer another value |
 
@@ -2292,7 +2293,7 @@ and goes back to the latest whole state.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `MAYA_DS4_KEEP_CANCELLED` | on (1) | `0`: a stopped read goes back to the state before the prompt and the next request reads the prompt again, as before |
+| `MAYA_DS4_KEEP_CANCELLED` | off (0) in this tree (opt-in) | `1`: a stopped read keeps what it read. Off: a stopped read goes back to the state before the prompt and the next request reads the prompt again, as before |
 
 The engine's log says what a stopped read kept (`stopped while reading the prompt of N tokens, after T ms; the K tokens
 read are kept, part way: a request that reads on to token S at least goes on from token K`), and a prompt that read
