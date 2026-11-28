@@ -7458,7 +7458,7 @@ struct Model::Impl {
                                  th->bytes == (uint64_t) g.vocab * R * 2;
                 if (f16 && markov_q8) {   // (DS4_MARKOV_Q8: its rows as Q8_0 blocks, the whole head's bytes for them)
                     if (!mk_q8(d, *th, d.mk_v0, d.mk_vn, d.mk_share_q8, err, acct) ||
-                        !dalloc(d, d.mk_erow, (size_t) R, err) || !dalloc(d, d.mk_ints, (size_t) kWin + 2, err))
+                        !dalloc(d, d.mk_erow, (size_t) R, err) || !dalloc(d, d.mk_ints, (size_t) 2 * kWin + 2, err))
                         return false;
                 } else if (f16) {
                     std::vector<uint16_t> rows((size_t) d.mk_vn * R);
@@ -7469,7 +7469,7 @@ struct Model::Impl {
                     if (th->dtype == "BF16")
                         for (uint16_t& h : rows) h = maya::kernels::f16_from_f32(bf16_to_f32(h));
                     if (!dalloc(d, d.mk_share, rows.size(), err, acct) || !dalloc(d, d.mk_erow, (size_t) R, err) ||
-                        !dalloc(d, d.mk_ints, (size_t) kWin + 2, err))
+                        !dalloc(d, d.mk_ints, (size_t) 2 * kWin + 2, err))
                         return false;
                     CK(cudaMemcpy(d.mk_share, rows.data(), rows.size() * 2, cudaMemcpyHostToDevice));
                 }
@@ -18346,9 +18346,13 @@ struct Model::Impl {
     // conversation) - and the trunk's head for all of them; then each conversation's markov chain and confidences, as
     // draft_() makes them for one.  The drafter's argmax only (no sampled drafts).  draft_() itself is not used here:
     // one conversation drafts exactly as before.
-    bool can_draft_multi(const int* sv, int n) const {
-        const int T = g.d_block;
-        if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > kWin + 2 ||
+    // `rows`: the block's rows a conversation (0: the pack's d_block).  A shorter block makes its first `rows`
+    // drafts - the same tokens a full block makes for those positions, since a row reads only the rows before it in
+    // its block - so n conversations fit kWin rows where n * d_block would not (--spec-adaptive: 4 x 4 at
+    // --parallel 4 with d_block 5, in place of no drafter pass at all).
+    bool can_draft_multi(const int* sv, int n, int rows = 0) const {
+        const int T = rows > 0 ? std::min(rows, g.d_block) : g.d_block;
+        if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > 2 * kWin + 2 ||
             dump_d != nullptr || lend_broken)
             return false;
         for (int c = 0; c < n; ++c) {
@@ -18359,17 +18363,18 @@ struct Model::Impl {
         return true;
     }
     bool draft_multi(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
-                     std::vector<std::vector<float>>& conf, std::string& err) {
+                     std::vector<std::vector<float>>& conf, std::string& err, int rows = 0) {
         out.assign((size_t) std::max(0, n), {});
         conf.assign((size_t) std::max(0, n), {});
-        if (!can_draft_multi(sv, n)) {
+        const int tb = rows > 0 ? std::min(rows, g.d_block) : g.d_block;
+        if (!can_draft_multi(sv, n, tb)) {
             err = "draft_multi: these conversations do not draft in one pass";
             return false;
         }
         const double t0 = now_ms();
         drafts_q = false;
         seq_park();   // (every conversation's position in sqs)
-        const bool ok = draft_multi_(sv, ys, n, out, conf, err);
+        const bool ok = draft_multi_(sv, ys, n, tb, out, conf, err);
         seq_unpark();
         for (int c = 0; c < n && max_drafts > 0; ++c)
             if ((int) out[(size_t) c].size() > max_drafts) {
@@ -18380,9 +18385,9 @@ struct Model::Impl {
         st.drafts_rounds += n;
         return ok;
     }
-    bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
+    bool draft_multi_(const int* sv, const int* ys, int n, int tb, std::vector<std::vector<int>>& out,
                       std::vector<std::vector<float>>& conf, std::string& err) {
-        const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
+        const int T = tb, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
         dp.nrow = NR;
         int tk[kWin];
@@ -25220,10 +25225,10 @@ void Model::pipe_tick() { p_->pipe_tick(); }
 int Model::pipe_sample(int slot, int row, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
     return p_->pipe_sample(slot, row, t, tp, tk, mp, seed, counter);
 }
-bool Model::can_draft_multi(const int* seqs, int n) const { return p_->can_draft_multi(seqs, n); }
+bool Model::can_draft_multi(const int* seqs, int n, int rows) const { return p_->can_draft_multi(seqs, n, rows); }
 bool Model::draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& d,
-                        std::vector<std::vector<float>>& c, std::string& err) {
-    return p_->draft_multi(seqs, ys, n, d, c, err);
+                        std::vector<std::vector<float>>& c, std::string& err, int rows) {
+    return p_->draft_multi(seqs, ys, n, d, c, err, rows);
 }
 bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed,
                          uint64_t counter, int& accepted, int& next, std::string& err) {

@@ -344,9 +344,13 @@ public:
     /// conversation seqs[i] after its token ys[i] (the drafter's argmax), the blocks' rows through the DSpark blocks
     /// together.  can_draft_multi: whether these conversations fit one pass (their blocks in a window, each its
     /// block's room in its context); else each drafts alone with draft().
-    bool can_draft_multi(const int* seqs, int n) const;
+    /// `rows` (--spec-adaptive): the drafter block's rows a conversation, 0 = the pack's d_block.  A block of fewer
+    /// rows makes its first `rows` drafts and the same tokens a full block makes for them (a row reads only the rows
+    /// before it in its block, and the markov step chains the drafts after the rows), so n conversations fit one pass
+    /// where n * d_block would be past verify_max() - each gives up only the drafts after its `rows`th.
+    bool can_draft_multi(const int* seqs, int n, int rows = 0) const;
     bool draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& drafts,
-                     std::vector<std::vector<float>>& conf, std::string& err);
+                     std::vector<std::vector<float>>& conf, std::string& err, int rows = 0);
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                       uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
 

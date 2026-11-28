@@ -135,7 +135,7 @@ void usage() {
                  "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--no-expert-cache] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none] [--dspark-conf F]\n"
-                 "           [--suffix-draft N]\n"
+                 "           [--suffix-draft N] [--spec-adaptive 0|1]\n"
                  "           [--vision on|off] [--mmap-experts on|off|auto] [--experts N (lossy: the router's top N)]\n"
                  "           [--parallel N (--serve: N conversations at once)]\n"
                  "           [--ssd-cache GB|auto|off [--ssd-policy lru|lfu]]   (the in-place experts in a RAM store; opt-in)\n"
@@ -929,8 +929,9 @@ void start_watchdog(const maya::ds4::Model& m) {
 std::vector<int> g_vram_gpus;   // --gpus (empty: every visible GPU): the cards the prompt line's free VRAM is asked of
 
 int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack,
-          Lookup* lk, DraftCost* dc) {
+          Lookup* lk, DraftCost* dc, bool adaptive = false) {
     const maya::ds4::Stats s_serve0 = m.stats();   // (DS4_PROF: the whole serve's windows, the shutdown line)
+    const bool spec_adaptive = adaptive;   // (--spec-adaptive: the allocator's B* and the shorter drafter blocks)
     std::vector<int> eos = parse_ids(eos_list);
     // (MAYA_MIXED_FRONT: the first layers here, the rest in a second engine - pictures and log-probabilities are not
     //  carried through it: the server is told there are none, and a request that asks is refused below)
@@ -2389,6 +2390,38 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::vector<int> got;             // a round's tokens still to write, the last first
             maya::ds4::LogprobRow tok_lp;   // (logprobs=<k>: tok's row, and got's rows as got)
             std::vector<maya::ds4::LogprobRow> got_lp;
+            // --spec-adaptive: which conversations the drafter pass takes when they cannot all fit it, by how much
+            // their drafts held lately and how long they waited (a conversation 3 rounds without a draft goes first)
+            double acc_ema = 0.0;
+            int wait = 0;
+        };
+        // --spec-adaptive telemetry (MAYA_DS4_SPEC_STATS=1): what the allocator chose - B (the step's rows in all) and
+        // the extra rows its drafts took, each drafting conversation's k_r, the drafts kept, the step's synced time
+        // (every verify_multi waits its head stream) and the tokens a second; the cost table it chose from is
+        // DraftPolicy's own (dc->text()).  One line every 64 rounds and at each request's end.
+        struct SpecStats {
+            long long rounds = 0, slots = 0, rows = 0, extra = 0, drafted = 0, acc = 0, tok = 0, reqs = 0;
+            long long khist[9] = {};
+            double ms = 0.0, t0 = 0.0;
+        } sst;
+        sst.t0 = now_ms();
+        const bool spec_stats = maya::platform::env_switch_value(ds4_env("DS4_SPEC_STATS"));
+        const auto spec_line = [&](const char* why) {
+            if (!spec_stats || sst.rounds == 0) return;
+            const double wall = std::max(1e-9, now_ms() - sst.t0);
+            std::string kh;
+            for (int k = 0; k <= 8; ++k)
+                if (sst.khist[k] > 0)
+                    kh += (kh.empty() ? "" : " ") + std::to_string(k) + ":" + std::to_string(sst.khist[k]);
+            std::fprintf(stderr,
+                         "ds4 spec-adaptive (%s): %lld rounds, %.2f conversations a round, B %.2f rows (%.2f extra), "
+                         "k_r %s, drafts %lld, kept %lld (%.1f%%), %.2f ms a step, %.2f tok/s, %lld requests\n",
+                         why, sst.rounds, (double) sst.slots / (double) sst.rounds, (double) sst.rows / (double) sst.rounds,
+                         (double) sst.extra / (double) sst.rounds, kh.empty() ? "-" : kh.c_str(), sst.drafted, sst.acc,
+                         sst.drafted > 0 ? 100.0 * (double) sst.acc / (double) sst.drafted : 0.0,
+                         sst.ms / (double) sst.rounds, 1000.0 * (double) sst.tok / wall, sst.reqs);
+            if (dc != nullptr)
+                std::fprintf(stderr, "ds4 spec-adaptive: cost, ms a step by its rows: %s\n", dc->text().c_str());
         };
         const int nseq = m.seq_count();
         std::vector<long long> seq_rid((size_t) nseq, -1);   // the request in each conversation (-1: idle)
@@ -2507,6 +2540,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::fprintf(stderr, "maya ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: %s\n",
                              dc->text().c_str());
             prof_line(a.sd, se);   // DS4_PROF: this request's decode (the multi windows', as a single request's are)
+            if (spec_stats) {
+                ++sst.reqs;
+                spec_line("request end");
+            }
             release(a);
         };
         // its prompt read: its first token picked, and it writes from the next turn on
@@ -2889,23 +2926,69 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         room = (int) a.r.soft_room(std::min<long long>(room, a.r.think_budget - a.produced), a.produced);
                     room_all[(size_t) i] = room;
                     rooms[(size_t) i] = room = std::min(room, share);
+                    if (spec_adaptive) ++a.wait;   // (a round without a draft adds up; a drafter pass resets it)
                     if (!((a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool && room > 1 && m.draft_block() > 0)) continue;
                     tried[(size_t) i] = 1;
                     dsv.push_back(a.seq);
                     dys.push_back(a.tok);
                     dix.push_back(i);
                 }
+                // --spec-adaptive: n conversations' blocks in one drafter pass (Model::draft_multi) - the pack's block
+                // each (d_block rows: 5 here) while n * d_block fits verify_max(), else a shorter block of
+                // verify_max() / n rows each (at --parallel 4: 4 rows, 4 drafts, 16 rows in all: the fourth
+                // conversation's first draft is worth more than another one's fifth).  Below 2 rows a conversation
+                // there is no worth, so at most verify_max() / d_block of them draft a round - by their drafts' recent
+                // acceptance, and a conversation 3 rounds without a draft first, so none waits for long.
+                int tb = 0;   // (the block's rows; 0: the pack's d_block)
+                if (spec_adaptive && (int) dsv.size() > 1) {
+                    const int td = m.draft_block(), vm = m.verify_max(), n0 = (int) dsv.size();
+                    if (n0 * td > vm) {
+                        const int rr = vm / n0;
+                        if (rr >= 2) tb = std::min(td, rr);
+                        else {
+                            const int keep = std::max(1, vm / td);
+                            std::vector<int> ord((size_t) n0);
+                            for (int j = 0; j < n0; ++j) ord[(size_t) j] = j;
+                            const auto score = [&](int j) {
+                                const Act& a = *need[(size_t) dix[(size_t) j]];
+                                return a.acc_ema + 0.2 * std::min(a.wait, 6);
+                            };
+                            std::sort(ord.begin(), ord.end(), [&](int x, int y) {
+                                const bool fx = need[(size_t) dix[(size_t) x]]->wait >= 3;
+                                const bool fy = need[(size_t) dix[(size_t) y]]->wait >= 3;
+                                if (fx != fy) return fx;
+                                const double sx = score(x), sy = score(y);
+                                return sx != sy ? sx > sy : x < y;
+                            });
+                            std::vector<int> nsv, ndys, ndix;
+                            for (int j = 0; j < n0; ++j) {
+                                const int i = dix[(size_t) ord[(size_t) j]];
+                                if (j < keep) {
+                                    nsv.push_back(need[(size_t) i]->seq);
+                                    ndys.push_back(need[(size_t) i]->tok);
+                                    ndix.push_back(i);
+                                } else
+                                    tried[(size_t) i] = 0;   // (its token this round, its drafts next)
+                            }
+                            dsv.swap(nsv);
+                            dys.swap(ndys);
+                            dix.swap(ndix);
+                        }
+                    }
+                }
                 // their drafts: in one drafter pass where they fit one (Model::draft_multi), else one after another
                 // (the drafter's argmax either way: verify_multi takes each draft as a point)
                 const int nd = (int) dsv.size();
-                const bool one_pass = nd > 1 && m.can_draft_multi(dsv.data(), nd);
+                const bool one_pass = nd > 1 && m.can_draft_multi(dsv.data(), nd, tb);
                 if (nd > 1 && !one_pass) {   // (more drafters than one pass holds - four with DSpark's block: a drafter
                                              //  pass each cost more than their drafts won, so a token of each)
                     for (int j : dix) tried[(size_t) j] = 0;
                 } else if (one_pass) {
                     std::vector<std::vector<int>> dd;
                     std::vector<std::vector<float>> cc;
-                    failed = !m.draft_multi(dsv.data(), dys.data(), nd, dd, cc, err);
+                    failed = !m.draft_multi(dsv.data(), dys.data(), nd, dd, cc, err, tb);
+                    if (!failed && spec_adaptive)
+                        for (int j = 0; j < nd; ++j) need[(size_t) dix[(size_t) j]]->wait = 0;
                     for (int j = 0; j < nd && !failed; ++j) {
                         drafts[(size_t) dix[(size_t) j]] = std::move(dd[(size_t) j]);
                         confs[(size_t) dix[(size_t) j]] = std::move(cc[(size_t) j]);
@@ -2965,7 +3048,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         fixed_tok += maya::spec::DraftPolicy::tokens(qs[(size_t) i].data(), keep);
                     }
                 }
-                if (sp != nullptr && !failed) {
+                if (sp != nullptr && !failed && fixed_rows + (int) pix.size() > m.verify_max()) {
+                    // (requests with their own cut alone fill the step: the planned ones keep their token this round)
+                    for (int i : pix) drafts[(size_t) i].clear();
+                    pix.clear();
+                }
+                if (sp != nullptr && !failed && !pix.empty()) {
                     int64_t ctx = 0;   // (the band: the longest context of the step)
                     for (Act* a : need) ctx = std::max<int64_t>(ctx, m.seq_pos(a->seq));
                     sp->set_context(ctx);
@@ -3024,9 +3112,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             }
                             stepped = i == nn - 1;   // (every verdict taken)
                             if (dc != nullptr && !d.empty()) dc->alone.observe_drafts(confs[(size_t) i].data(), (int) d.size(), acc);
+                            if (spec_adaptive && !d.empty())
+                                a.acc_ema = 0.9 * a.acc_ema + 0.1 * ((double) acc / (double) d.size());
                             a.counter += (unsigned long long) acc + 1;
                             a.d_off += (long long) d.size();
                             a.d_acc += acc;
+                            if (spec_stats) {
+                                sst.acc += acc;
+                                sst.tok += acc + 1;
+                            }
                             a.cool = tried[(size_t) i] && d.empty();
                             a.got.assign(d.begin(), d.begin() + acc);
                             a.got.push_back(next);
@@ -3040,6 +3134,23 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     int rows_all = 0;
                     for (const std::vector<int>& d : drafts) rows_all += 1 + (int) d.size();
                     sp->observe_cost(rows_all, now_ms() - t_step);
+                }
+                if (spec_stats) {
+                    ++sst.rounds;
+                    sst.slots += nn;
+                    if (stepped) {
+                        int rows_all = 0;
+                        for (const std::vector<int>& d : drafts) rows_all += 1 + (int) d.size();
+                        sst.rows += rows_all;
+                        sst.extra += rows_all - nn;
+                        sst.ms += now_ms() - t_step;
+                        for (const std::vector<int>& d : drafts) {
+                            if (d.empty()) continue;
+                            ++sst.khist[std::min((int) d.size(), 8)];
+                            sst.drafted += (long long) d.size();
+                        }
+                    }
+                    if (sst.rounds % 64 == 0) spec_line("64 rounds");
                 }
             }
         };
@@ -4110,6 +4221,7 @@ int main(int argc, char** argv) {
     std::string ids_s, dump, eos = "1", ppl;
     int n = 0, window = 16, suffix_draft = 3;
     bool spec = true;
+    bool spec_adaptive = false, adaptive_set = false;   // (--spec-adaptive: the verification budget B*)
     bool dspark_on_asked = false;   // (--dspark on given: a pack without drafter blocks is then told)
     float temp = 0.0f;   // the CLI's sampling (0: greedy)
     unsigned long long cli_seed = 1;
@@ -4160,6 +4272,15 @@ int main(int argc, char** argv) {
             dspark_set = true;
         } else if (a == "--dspark-conf") o.dspark_conf = (float) std::atof(val("--dspark-conf").c_str());
         else if (a == "--suffix-draft") suffix_draft = std::max(0, std::atoi(val("--suffix-draft").c_str()));
+        else if (a == "--spec-adaptive") {   // (0/1/on/off, or bare: on)
+            const std::string v = (i + 1 < argc) ? argv[i + 1] : "";
+            if (v == "0" || v == "1" || v == "on" || v == "off" || v == "true" || v == "false") {
+                spec_adaptive = !(v == "0" || v == "off" || v == "false");
+                ++i;
+            } else
+                spec_adaptive = true;
+            adaptive_set = true;
+        }
         else if (a == "--tp") o.tp = std::max(1, std::atoi(val("--tp").c_str()));
         else if (a == "--prefill-chunk") o.prefill_chunk = std::max(0, std::atoi(val("--prefill-chunk").c_str()));
         else if (a == "--threads") o.threads = val("--threads") != "off";
@@ -4340,6 +4461,12 @@ int main(int argc, char** argv) {
     }
     maya::ds4::Model m;
     std::string err;
+    // --spec-adaptive / MAYA_DS4_SPEC_ADAPTIVE (off by default): DSpark's verification budget B* by the confidence
+    // head's survival probabilities and this PC's measured step cost (maya/spec/draft_policy.hpp's cost-aware plan),
+    // and the drafter's blocks shortened so a --parallel step's conversations fit one pass (4 x 4 at --parallel 4
+    // with a 5-row block, where the even 16-row split drafts none of them).  The tokens are the same either way:
+    // only which drafts are made and verified, and how many a round, moves.
+    if (!adaptive_set) spec_adaptive = maya::platform::env_switch_value(ds4_env("DS4_SPEC_ADAPTIVE"));
     o.lookup = suffix_draft > 0;   // (its verify windows' buffers, with no drafter too)
     if (!m.load(o, err)) {
         std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
@@ -4357,13 +4484,18 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ds4: MAYA_DS4_LK_REUSE=%d%s\n", lk_reuse_on() ? 1 : 0,
                          lk_reuse_check_on() ? " (check=1)" : "");
     }
-    std::unique_ptr<DraftCost> dc;   // (DS4_DRAFT_COST: DSpark's window by this PC's measured cost, over the run)
-    if (const char* v = ds4_env("DS4_DRAFT_COST"); v != nullptr && std::atoi(v) != 0 && m.draft_block() > 0) {
+    std::unique_ptr<DraftCost> dc;   // (DS4_DRAFT_COST / --spec-adaptive: DSpark's window by this PC's measured cost)
+    const char* dc_env = ds4_env("DS4_DRAFT_COST");
+    const bool dc_asked = (dc_env != nullptr && std::atoi(dc_env) != 0) || spec_adaptive;
+    if (dc_asked && m.draft_block() > 0) {
         dc = std::make_unique<DraftCost>(m.verify_max());
-        std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST: DSpark's window by the measured cost of its rows (opt-in; the "
-                             "same tokens)\n");
-    } else if (ds4_env("DS4_DRAFT_COST") != nullptr && std::atoi(ds4_env("DS4_DRAFT_COST")) != 0)
-        std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST: no DSpark drafter loaded, nothing to size\n");
+        std::fprintf(stderr,
+                     "maya-ds4: %s: DSpark's window by the measured cost of its rows (opt-in; the same tokens)\n",
+                     spec_adaptive ? "--spec-adaptive (B* by the confidences and this PC's step cost)"
+                                   : "DS4_DRAFT_COST");
+    } else if (dc_asked)
+        std::fprintf(stderr, "maya-ds4: %s: no DSpark drafter loaded, nothing to size\n",
+                     spec_adaptive ? "--spec-adaptive" : "DS4_DRAFT_COST");
     if (ds4_env("DS4_RHELPER_SERVE") != nullptr) {   // MAYA_MIXED_HELPER: a lead engine's experts, then the end
         if (!m.rhelper_serve(err)) {
             std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
@@ -4380,7 +4512,7 @@ int main(int argc, char** argv) {
     }
     if (serve_mode) {
         g_vram_gpus = o.gpus;
-        return serve(m, eos, spec, o.dspark_conf, o.pack, lk.get(), dc.get());
+        return serve(m, eos, spec, o.dspark_conf, o.pack, lk.get(), dc.get(), spec_adaptive);
     }
     if (!prof_run.empty()) return profile_run(m, prof_run, o.profile_out);
     if (!spec_eval_path.empty()) return spec_eval(m, spec_eval_path, n > 0 ? n : 256, temp, cli_seed);
