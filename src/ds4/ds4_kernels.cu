@@ -1,6 +1,7 @@
 // src/ds4/ds4_kernels.cu - DeepSeek-V4.1's device kernels (see ds4_kernels.cuh).  No fast math here: the rotary
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
 #include "ds4_kernels.cuh"
+#include "ds4_ar6.cuh"   // (DS4_AR6_P2P: the six-member decode all-reduce, allreduce_ar6)
 #include "ds4_knobs.hpp"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_pdl.cuh"
@@ -5534,6 +5535,12 @@ bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, uns
 }
 void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s) {
     const int slot = (int) (seq % (unsigned) a.slots);
+    // six members over their direct links (DS4_AR6_P2P=1): Two-Shot WC or Hier 2x3, FP16 on the wire.  false - a
+    // shape it does not take - and the host-mapped reduce-scatter below takes the call, as it always did
+    if (a.ar6 != nullptr) {
+        if (allreduce_ar6(x, n, *a.ar6, mi, seq, s)) return;
+        (void) cudaGetLastError();
+    }
     if (a.nm == 2 && a.ar2 > 0 && a.pflags != nullptr) {   // (DS4_AR2: the put and the sums in one pipelined launch)
         const int n4 = n / 4;
         const int blocks = std::max(1, std::min(kAr2Blocks, cdiv(n4, kThreads)));

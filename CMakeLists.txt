@@ -1150,7 +1150,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # libraries (src/ds4)
   # (CUDA, or HIP through include/maya/hip_compat as the GLM engine; Linux and Windows)
   if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
-    add_executable(maya-ds4 src/ds4/ds4_main.cpp src/ds4/ds4_model.cu src/ds4/ds4_kernels.cu src/ds4/ds4_vision.cu
+    add_executable(maya-ds4 src/ds4/ds4_main.cpp src/ds4/ds4_model.cu src/ds4/ds4_kernels.cu src/ds4/ds4_ar6.cu src/ds4/ds4_vision.cu
                               src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp
                               src/ds4/ds4_lane_parity.cpp
                               src/ds4/ds4_lt.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_packinfo.cpp
@@ -1183,7 +1183,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     if(DS4_CUDA_PEER_AR AND NOT MAYA_ENABLE_HIP)
       target_sources(maya-ds4 PRIVATE src/ds4/ds4_peer_calibrate.cu)
       add_executable(ds4_peer_allreduce_test EXCLUDE_FROM_ALL tests/ds4_peer_allreduce_test.cu
-                     src/ds4/ds4_kernels.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_peer_calibrate.cu)
+                     src/ds4/ds4_kernels.cu src/ds4/ds4_ar6.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_peer_calibrate.cu)
       target_include_directories(ds4_peer_allreduce_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
       target_link_libraries(ds4_peer_allreduce_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
     endif()
@@ -1254,7 +1254,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     # the GGUF kernels (BF16 matrices, MXFP4 experts) against a double-precision reference, and the packed KV caches
     # against the BF16 rows bit for bit (needs a GPU, no model)
     add_executable(ds4_gguf_test tests/ds4_gguf_test.cu src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu
-                                 src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_kernels.cu src/ds4/ds4_lane_parity.cpp
+                                 src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_kernels.cu src/ds4/ds4_ar6.cu src/ds4/ds4_lane_parity.cpp
                                  src/ds4/ds4_host_ar.cpp)
     target_include_directories(ds4_gguf_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
     if(NOT MSVC)   # (its host side computes exp_portable too: no fused multiply-adds there either, as ds4_lane_parity.cpp)
@@ -1266,7 +1266,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     endif()
     # route_publish's count (issue #501): a host-free layer's routes counted on the device, the picks bit for bit as
     # without it (needs a GPU, no model)
-    add_executable(ds4_route_count_test tests/ds4_route_count_test.cu src/ds4/ds4_kernels.cu src/ds4/ds4_host_ar.cpp)
+    add_executable(ds4_route_count_test tests/ds4_route_count_test.cu src/ds4/ds4_kernels.cu src/ds4/ds4_ar6.cu src/ds4/ds4_host_ar.cpp)
     target_include_directories(ds4_route_count_test PRIVATE ${_maya_gpu_include_directories} include)
     target_link_libraries(ds4_route_count_test PRIVATE ${_maya_gpu_runtime_target})
     add_test(NAME ds4_route_count COMMAND ds4_route_count_test)
@@ -1274,13 +1274,13 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     # DS4_MULTI_ATTN: a multi step's attention for all its rows in one launch a step against each conversation's run
     # alone (attn_core's launches), bit for bit on random rings and caches - decode rows, verify windows, drafter
     # blocks (needs a GPU, no model; built by name)
-    add_executable(ds4_multi_attn_test EXCLUDE_FROM_ALL tests/ds4_multi_attn_test.cu src/ds4/ds4_kernels.cu
+    add_executable(ds4_multi_attn_test EXCLUDE_FROM_ALL tests/ds4_multi_attn_test.cu src/ds4/ds4_kernels.cu src/ds4/ds4_ar6.cu
                                        src/ds4/ds4_host_ar.cpp)
     target_include_directories(ds4_multi_attn_test PRIVATE ${_maya_gpu_include_directories} include)
     target_link_libraries(ds4_multi_attn_test PRIVATE ${_maya_gpu_runtime_target})
     # DS4_INDEX_TC: the indexer's scores on the tensor cores (RDNA 3: WMMAs) against the CUDA cores' kernel, and their
     # times (needs a GPU, no model; built by name, run with DS4_INDEX_TC=1 - on CUDA it is opt-in, on RDNA 3 the default)
-    add_executable(ds4_index_score_tc EXCLUDE_FROM_ALL tests/ds4_index_score_tc.cu src/ds4/ds4_kernels.cu
+    add_executable(ds4_index_score_tc EXCLUDE_FROM_ALL tests/ds4_index_score_tc.cu src/ds4/ds4_kernels.cu src/ds4/ds4_ar6.cu
                                       src/ds4/ds4_host_ar.cpp)
     target_include_directories(ds4_index_score_tc PRIVATE ${_maya_gpu_include_directories} include src/ds4)
     target_link_libraries(ds4_index_score_tc PRIVATE ${_maya_gpu_runtime_target})
@@ -1728,7 +1728,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     add_executable(hip_ds4_exl3_helper EXCLUDE_FROM_ALL tests/hip/ds4_exl3_helper.cpp)
     target_link_libraries(hip_ds4_exl3_helper PRIVATE maya_kernels maya_hip_runtime)
     add_executable(ds4_peer_allreduce_test EXCLUDE_FROM_ALL tests/ds4_peer_allreduce_test.cu
-                       src/ds4/ds4_kernels.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_peer_calibrate.cu)
+                       src/ds4/ds4_kernels.cu src/ds4/ds4_ar6.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_peer_calibrate.cu)
     target_include_directories(ds4_peer_allreduce_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
     target_link_libraries(ds4_peer_allreduce_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
     add_executable(hip_expert_kernel_bench tests/hip/expert_kernel_bench.cpp)
@@ -1747,7 +1747,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_link_libraries(glm_attn_bench PRIVATE maya_kernels maya_hip_runtime)
     add_test(NAME glm_attn_parity COMMAND glm_attn_bench --parity-only)
     set_tests_properties(glm_attn_parity PROPERTIES TIMEOUT 120)
-    add_executable(ds4_attention_layout_bench EXCLUDE_FROM_ALL tests/ds4_attention_layout_bench.cu src/ds4/ds4_kernels.cu)
+    add_executable(ds4_attention_layout_bench EXCLUDE_FROM_ALL tests/ds4_attention_layout_bench.cu src/ds4/ds4_kernels.cu src/ds4/ds4_ar6.cu)
     target_include_directories(ds4_attention_layout_bench PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
     target_link_libraries(ds4_attention_layout_bench PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
     add_executable(mm3_attn_bench EXCLUDE_FROM_ALL tests/hip/mm3_attn_bench.cu src/mm3/mm3_kernels.cu)

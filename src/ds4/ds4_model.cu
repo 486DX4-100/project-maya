@@ -26,6 +26,7 @@
 #endif
 #include "ds4_gguf_cpu.hpp"
 #include "ds4_iq.cuh"
+#include "ds4_ar6.cuh"   // (DS4_AR6_P2P: the six-member decode all-reduce over direct P2P)
 #include "ds4_kernels.cuh"
 #include "ds4_lane_parity.hpp"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
@@ -2652,6 +2653,11 @@ struct Model::Impl {
         }
         rc_cv.notify_all();
         if (rc_th.joinable()) rc_th.join();
+        for (Group& G : groups)   // (DS4_AR6_P2P: the six-member rows, on their own GPUs)
+            if (G.ar.ar6 != nullptr) {
+                ar6_destroy(G.ar.ar6);
+                G.ar.ar6 = nullptr;
+            }
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             for (void* p : d.allocs) cudaFree(p);
@@ -4816,6 +4822,24 @@ struct Model::Impl {
             if (chunk > 0 && G.arb.nm > 1 && !gmap(G, G.arb.flags, (size_t) G.arb.nm * G.arb.slots * 32, err)) return false;
             if (chunk > 0 && G.arb.nm > 2 && !gmap(G, G.arb.bflags, (size_t) 2 * G.arb.nm * G.arb.slots * kArBlocks * 8, err))
                 return false;
+            // DS4_AR6_P2P: six members - the decode's all-reduces (G.ar only; G.arb, a chunk's, keeps its own rows)
+            // over the cards' direct links, 5.2 MB a GPU at slots 4 (the test's own figure).  Anything short - no peer
+            // access on a pair, no room -
+            // leaves the group on its host-mapped rows, which every kernel still takes
+            if (G.ar.nm == 6 && G.ar.nm == (int) G.mem.size() && ar6_enabled()) {
+                std::vector<int> ar6_ids;
+                for (int m : G.mem) ar6_ids.push_back(devs[(size_t) m].id);
+                std::string ar6_err;
+                G.ar.ar6 = ar6_create(ar6_ids, (int) G.ar.stride, G.ar.slots, ar6_err);
+                if (G.ar.ar6 == nullptr)
+                    std::fprintf(stderr, "ds4: DS4_AR6_P2P: the six-member group stays host-mapped (%s)\n",
+                                 ar6_err.c_str());
+                else
+                    std::fprintf(stderr,
+                                 "ds4: DS4_AR6_P2P: %.1f MB a GPU on CUDA%d..%d, Two-Shot WC up to %d KB on the "
+                                 "wire, Hier 2x3 (1S) above (algo %d)\n",
+                                 G.ar.ar6->mb, G.ar.ar6->ids[0], G.ar.ar6->ids[5], kAr6TwoShotWire >> 10, ar6_algo());
+            }
             // 5 members or more: a chunk's sums by the host (DS4_AR_HOST: the members from which, 0 off; threads
             // DS4_AR_HOST_THREADS, 32) - unless DS4_AR_DMA=0 (chunk_allreduce_on: the kernels' own sums then)
             const char* hm = std::getenv("DS4_AR_HOST");

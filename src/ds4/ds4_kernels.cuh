@@ -547,6 +547,7 @@ void set_flag(unsigned* flag, unsigned v, cudaStream_t s);
 /// A tensor-parallel group's all-reduce: host-mapped rows data[member][slot] (stride floats), flags[member][slot]
 /// (32 apart).  x (n floats, n % 4 == 0: this member's partial) -> the sum of the nm members' partials in member order,
 /// the same bits on every member; seq counts the group's all-reduces (the same on each member), slot = seq % slots.
+struct Ar6Group;
 struct ArGroup {
     float* data = nullptr;
     unsigned* flags = nullptr;
@@ -560,6 +561,9 @@ struct ArGroup {
     // (2: FP16 on the wire)
     unsigned* pflags = nullptr;
     int ar2 = 0;
+    // six members over direct P2P (DS4_AR6_P2P; ds4_ar6.cuh): null unless this group's decode rows go that way, and
+    // then allreduce() takes it whenever the call fits (a shape it does not, or a launch that fails, falls back)
+    Ar6Group* ar6 = nullptr;
 };
 constexpr int kArBlocks = 64;
 constexpr int kAr2Blocks = 64;
