@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace maya::ds4 {
 namespace {
@@ -84,9 +85,51 @@ __device__ __forceinline__ uint4 pack_acc(const float (&acc)[8]) {   // (the sum
     return v.u4;
 }
 
+// The wall clock, in ns: NVIDIA's %globaltimer counts nanoseconds; HIP's wall clock is the same idea.  A core cycle
+// counter (clock64) may move backwards on this hardware - a deadline on it would never be reached.
+__device__ __forceinline__ unsigned long long ar6_clock_ns() {
+#if defined(__CUDACC__) && !defined(MAYA_USE_HIP)
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+#else
+    return (unsigned long long) clock64();
+#endif
+}
+
+// A flag's wait: `>= seq`, with the deadline read once every 1024 iterations (nothing on the hot path).  false: the
+// wait gave up - this rank's diag entry records the stage, the algorithm, the sequence it waited for and every
+// member's flag in that slot as it stood, and the block's `aborted` flag stops the step (no endless 170 W spin).
+__device__ __forceinline__ bool ar6_wait(const uint32_t* my, uint32_t seq, const Ar6Table& t, unsigned stage,
+                                         unsigned algo, int peer, unsigned long long start_ns, int* aborted) {
+    unsigned i = 0;
+    while (ld_acquire_sys_u32(my) < seq) {
+        if (t.timeout_ns == 0 || (++i & 1023u) != 0u) continue;
+        if (*(const volatile int*) aborted != 0) return false;
+        const unsigned long long now = ar6_clock_ns();
+        if (now - start_ns < t.timeout_ns) continue;
+        if (atomicCAS(aborted, 0, 1) == 0 && t.diag != nullptr) {
+            Ar6DiagEntry& e = t.diag->rank[t.rank];
+            static_assert(sizeof(e.error) == sizeof(uint32_t), "Ar6DiagEntry::error must be 32-bit");
+            e.stage = stage;
+            e.algo = algo;
+            e.seq = seq;
+            e.expected = seq;
+            e.elapsed_ns = now - start_ns;
+            e.timeout_ns = t.timeout_ns;
+            for (int j = 0; j < t.gpus; ++j) e.observed[j] = ld_acquire_sys_u32(my - peer + j);
+            __threadfence_system();
+            st_release_sys_u32((uint32_t*) &e.error, 1u);
+        }
+        return false;
+    }
+    return true;
+}
+
 // Algorithm 1 (the bench's): reduce-scatter, then all-gather of the sums with every peer's slice written in one burst.
 // 2 RTT, 1.67*B a card.  Every element is summed by its owner in member order and rounded once - ar_rs16's bits.
-__device__ __forceinline__ void two_shot_step(const Ar6Table& t, float* __restrict__ x, int n_vec4, uint32_t seq) {
+__device__ __forceinline__ bool two_shot_step(const Ar6Table& t, float* __restrict__ x, int n_vec4, uint32_t seq,
+                                              unsigned long long start_ns, int* aborted) {
     const int tid = threadIdx.x, G = t.gpus, r = t.rank;
     const int slot = (int) (seq & (uint32_t) t.slot_mask);
     const int slice = t.slice;
@@ -101,11 +144,10 @@ __device__ __forceinline__ void two_shot_step(const Ar6Table& t, float* __restri
     __threadfence_system();
     __syncthreads();
     if (tid < G && tid != r) st_release_sys_u32(t.f1[tid] + slot * G + r, seq);
-    if (tid < G && tid != r) {
-        const uint32_t* my = t.f1[r] + slot * G + tid;
-        while (ld_acquire_sys_u32(my) < seq) {}
-    }
+    if (tid < G && tid != r)
+        (void) ar6_wait(t.f1[r] + slot * G + tid, seq, t, 1, 1, tid, start_ns, aborted);
     __syncthreads();
+    if (*aborted) return false;
 
     // phase 2a: this member's slice reduced in member order, rounded once, into x and into its dst row
     const int rbeg = (r * n_vec4) / G, rend = ((r + 1) * n_vec4) / G;
@@ -133,11 +175,10 @@ __device__ __forceinline__ void two_shot_step(const Ar6Table& t, float* __restri
     __threadfence_system();
     __syncthreads();
     if (tid < G && tid != r) st_release_sys_u32(t.f2[tid] + slot * G + r, seq);
-    if (tid < G && tid != r) {
-        const uint32_t* my = t.f2[r] + slot * G + tid;
-        while (ld_acquire_sys_u32(my) < seq) {}
-    }
+    if (tid < G && tid != r)
+        (void) ar6_wait(t.f2[r] + slot * G + tid, seq, t, 2, 1, tid, start_ns, aborted);
     __syncthreads();
+    if (*aborted) return false;
 
     // phase 2c: the peers' sums back into x
     for (int k = 0; k < G - 1; ++k) {
@@ -146,11 +187,13 @@ __device__ __forceinline__ void two_shot_step(const Ar6Table& t, float* __restri
         const uint4* __restrict__ peer = t.dst[r] + (size_t) slot * slice + cbeg;
         for (int i = tid; i < cend - cbeg; i += blockDim.x) unpack8(ld_cg_u4(peer + i), x + (size_t) (cbeg + i) * 8);
     }
+    return true;
 }
 
 // Algorithm 2 (the bench's): pair reduce-scatter inside (0,1)/(2,3)/(4,5), a 3-way one-shot between (0,2,4) and
 // (1,3,5), pair all-gather.  3 RTT, 1.0*B cross-root-complex, fan-out 2 at most.
-__device__ __forceinline__ void hier_step(const Ar6Table& t, float* __restrict__ x, int n_vec4, uint32_t seq) {
+__device__ __forceinline__ bool hier_step(const Ar6Table& t, float* __restrict__ x, int n_vec4, uint32_t seq,
+                                          unsigned long long start_ns, int* aborted) {
     const int tid = threadIdx.x, G = t.gpus, r = t.rank;
     const int slot = (int) (seq & (uint32_t) t.slot_mask);
     const int slice = t.slice;
@@ -168,10 +211,10 @@ __device__ __forceinline__ void hier_step(const Ar6Table& t, float* __restrict__
     __syncthreads();
     if (tid == 0) {
         st_release_sys_u32(t.f1[pair_peer] + slot * G + r, seq);
-        const uint32_t* my = t.f1[r] + slot * G + pair_peer;
-        while (ld_acquire_sys_u32(my) < seq) {}
+        (void) ar6_wait(t.f1[r] + slot * G + pair_peer, seq, t, 1, 2, pair_peer, start_ns, aborted);
     }
     __syncthreads();
+    if (*aborted) return false;
     uint4* __restrict__ my_mid = t.mid[r] + (size_t) slot * slice;
     {
         const uint4* pair_in = t.inbox[r] + (size_t) (slot * G + pair_peer) * slice;
@@ -194,11 +237,9 @@ __device__ __forceinline__ void hier_step(const Ar6Table& t, float* __restrict__
     __threadfence_system();
     __syncthreads();
     if (tid < 2) st_release_sys_u32(t.f2[inter[tid]] + slot * G + r, seq);
-    if (tid < 2) {
-        const uint32_t* my = t.f2[r] + slot * G + inter[tid];
-        while (ld_acquire_sys_u32(my) < seq) {}
-    }
+    if (tid < 2) (void) ar6_wait(t.f2[r] + slot * G + inter[tid], seq, t, 2, 2, inter[tid], start_ns, aborted);
     __syncthreads();
+    if (*aborted) return false;
     uint4* __restrict__ my_dst_half = t.dst[r] + (size_t) slot * slice + my_beg;
     {
         // the three pairs' sums in pair order 0,1,2 whichever pair this member is in: every member then has the same
@@ -227,23 +268,32 @@ __device__ __forceinline__ void hier_step(const Ar6Table& t, float* __restrict__
     __syncthreads();
     if (tid == 0) {
         st_release_sys_u32(t.f3[pair_peer] + slot * G + r, seq);
-        const uint32_t* my = t.f3[r] + slot * G + pair_peer;
-        while (ld_acquire_sys_u32(my) < seq) {}
+        (void) ar6_wait(t.f3[r] + slot * G + pair_peer, seq, t, 3, 2, pair_peer, start_ns, aborted);
     }
     __syncthreads();
+    if (*aborted) return false;
     {
         const uint4* __restrict__ peer = t.dst[r] + (size_t) slot * slice + peer_beg;
         for (int i = tid; i < my_len; i += blockDim.x) unpack8(ld_cg_u4(peer + i), x + (size_t) (peer_beg + i) * 8);
     }
+    return true;
 }
 
 __global__ void __launch_bounds__(kAr6Threads) ar6_two_shot_kernel(Ar6Table t, float* __restrict__ x, int n_vec4,
                                                                   uint32_t seq) {
-    two_shot_step(t, x, n_vec4, seq);
+    __shared__ int aborted;
+    if (threadIdx.x == 0) aborted = 0;
+    __syncthreads();
+    const unsigned long long start = t.timeout_ns != 0 ? ar6_clock_ns() : 0;
+    (void) two_shot_step(t, x, n_vec4, seq, start, &aborted);
 }
 __global__ void __launch_bounds__(kAr6Threads) ar6_hier_kernel(Ar6Table t, float* __restrict__ x, int n_vec4,
                                                                uint32_t seq) {
-    hier_step(t, x, n_vec4, seq);
+    __shared__ int aborted;
+    if (threadIdx.x == 0) aborted = 0;
+    __syncthreads();
+    const unsigned long long start = t.timeout_ns != 0 ? ar6_clock_ns() : 0;
+    (void) hier_step(t, x, n_vec4, seq, start, &aborted);
 }
 
 bool env_on(const char* name) {
@@ -261,6 +311,16 @@ int ar6_algo() {
         return e != nullptr ? std::atoi(e) : 0;   // (0: by the wire size, 1: Two-Shot, 2: Hier 2x3)
     }();
     return a;
+}
+
+// A wait's deadline in ns (DS4_AR6_TIMEOUT_MS, 10000 by default, 0: none): on the wall clock the kernels read.
+unsigned long long ar6_timeout_ns() {
+    static const unsigned long long ns = [] {
+        const char* e = std::getenv("DS4_AR6_TIMEOUT_MS");
+        const long long ms = e != nullptr ? std::atoll(e) : (long long) kAr6TimeoutMs;
+        return ms > 0 ? (unsigned long long) ms * 1000000ull : 0ull;
+    }();
+    return ns;
 }
 
 Ar6Group* ar6_create(const std::vector<int>& ids, int max_elems, int slots, std::string& err) {
@@ -319,6 +379,19 @@ Ar6Group* ar6_create(const std::vector<int>& ids, int max_elems, int slots, std:
     g->slots = slots;
     g->slice = slice;
     for (int a = 0; a < G; ++a) g->ids[a] = ids[a];
+    // the diagnostics: host-mapped, one entry a rank, so a wait that gives up leaves its record where the host can
+    // read it without a copy or a sync (the device writes only this rank's entry, with plain stores)
+    void* diag = nullptr;
+    if (cudaHostAlloc(&diag, sizeof(Ar6Diag), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+        err = "ar6: cudaHostAlloc for the diagnostics";
+        (void) cudaGetLastError();
+        cudaSetDevice(cur);
+        delete g;
+        return nullptr;
+    }
+    std::memset(diag, 0, sizeof(Ar6Diag));
+    g->diag = (Ar6Diag*) diag;
+    const unsigned long long tmo = ar6_timeout_ns();
     size_t made = 0;
     bool ok = true;
     for (int a = 0; a < G && ok; ++a) {
@@ -358,6 +431,8 @@ Ar6Group* ar6_create(const std::vector<int>& ids, int max_elems, int slots, std:
         t.rank = a;
         t.slice = (int) slice;
         t.slot_mask = slots - 1;
+        t.diag = g->diag;
+        t.timeout_ns = tmo;
         for (int b = 0; b < G; ++b) {
             t.inbox[b] = (uint4*) g->owned[b][0];
             t.mid[b] = (uint4*) g->owned[b][1];
@@ -397,18 +472,77 @@ void ar6_destroy(Ar6Group* g) {
         (void) cudaGetLastError();
     }
     cudaSetDevice(cur);
+    if (g->diag != nullptr) {
+        (void) cudaFreeHost(g->diag);
+        g->diag = nullptr;
+    }
     delete g;
 }
 
-bool allreduce_ar6(float* x, int n, Ar6Group& g, int mi, unsigned seq, cudaStream_t s) {
-    if (!g.ready || x == nullptr || mi < 0 || mi >= g.gpus || n <= 0 || (n & 7) || n > g.max_elems) return false;
-    if (((uintptr_t) x & 31u) != 0) return false;   // (8 floats a lane)
+namespace {
+// A rank's call failed: sticky, and loud once.  Switching that rank to another transport is what would hang the
+// other five (they would wait for a flag it never writes), so nothing is launched here any more.
+void ar6_mark_dead(Ar6Group& g, int mi, int n, unsigned seq, const char* why) {
+    g.dead.store(true, std::memory_order_relaxed);
+    if (!g.reported.exchange(true, std::memory_order_relaxed))
+        std::fprintf(stderr,
+                     "ds4: AR6_FATAL rank=%d n=%d seq=%u: %s (no fallback to another transport: the model state is "
+                     "invalid, reload required)\n",
+                     mi, n, seq, why);
+}
+}  // namespace
+
+Ar6Call allreduce_ar6(float* x, int n, Ar6Group& g, int mi, cudaStream_t s) {
+    // (a) a shape this transport does not take: one answer for all six members, and the counter is not spent
+    if (!g.ready || x == nullptr || mi < 0 || mi >= g.gpus || n <= 0 || (n & 7) || n > g.max_elems)
+        return Ar6Call::kNotAr6;
+    // (b) a failure already on record on any rank: no launch, and no fallback (see ar6_mark_dead)
+    if (ar6_failed(g))
+        return Ar6Call::kFailed;
+    // (c) this rank's own defect (8 floats a lane): fatal - the other five would spin on its flag for good
+    if (((uintptr_t) x & 31u) != 0) {
+        ar6_mark_dead(g, mi, n, 0, "x is not 32-byte aligned");
+        return Ar6Call::kFailed;
+    }
+    const unsigned seq = g.rank_seq[mi].fetch_add(1, std::memory_order_relaxed) + 1;   // (this rank's own, spent now)
     const int n_vec4 = n / 8;
     const int algo = ar6_algo();
     const bool two = algo == 1 || (algo != 2 && n * 2 <= kAr6TwoShotWire);
-    if (two) ar6_two_shot_kernel<<<1, kAr6Threads, 0, s>>>(g.table[mi], x, n_vec4, (uint32_t) seq);
-    else ar6_hier_kernel<<<1, kAr6Threads, 0, s>>>(g.table[mi], x, n_vec4, (uint32_t) seq);
-    return cudaPeekAtLastError() == cudaSuccess;
+    if (two) ar6_two_shot_kernel<<<1, kAr6Threads, 0, s>>>(g.table[mi], x, n_vec4, seq);
+    else ar6_hier_kernel<<<1, kAr6Threads, 0, s>>>(g.table[mi], x, n_vec4, seq);
+    const cudaError_t le = cudaPeekAtLastError();
+    if (le != cudaSuccess) {
+        ar6_mark_dead(g, mi, n, seq, cudaGetErrorString(le));
+        return Ar6Call::kFailed;
+    }
+    return Ar6Call::kLaunched;
+}
+
+bool ar6_failed(const Ar6Group& g) {
+    if (g.diag == nullptr) return g.dead.load(std::memory_order_relaxed);
+    for (int r = 0; r < g.gpus; ++r)
+        if (*(const volatile uint32_t*) &g.diag->rank[r].error != 0) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return true;
+        }
+    return g.dead.load(std::memory_order_relaxed);
+}
+
+std::string ar6_failure_text(const Ar6Group& g) {
+    if (g.diag == nullptr) return std::string();
+    std::string out;
+    for (int r = 0; r < g.gpus; ++r) {
+        const Ar6DiagEntry& e = g.diag->rank[r];
+        if (e.error == 0) continue;
+        out += "AR6_TIMEOUT rank=" + std::to_string(r) + " seq=" + std::to_string(e.seq) + " stage=" +
+               std::to_string(e.stage) + " algo=" + std::string(e.algo == 1 ? "two_shot" : "hier") + " observed=[";
+        for (int j = 0; j < g.gpus; ++j) out += (j == 0 ? "" : ",") + std::to_string(e.observed[j]);
+        out += "] elapsed_ms=" + std::to_string(e.elapsed_ns / 1000000ull) + " timeout_ms=" +
+               std::to_string(e.timeout_ns / 1000000ull) + "\n";
+    }
+    if (!out.empty() && !g.reported.exchange(true, std::memory_order_relaxed))
+        std::fputs(out.c_str(), stderr);   // (the one line the log keeps: which rank, which stage, which flags)
+    return out;
 }
 
 }  // namespace maya::ds4

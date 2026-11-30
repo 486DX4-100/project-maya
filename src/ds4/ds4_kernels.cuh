@@ -562,7 +562,8 @@ struct ArGroup {
     unsigned* pflags = nullptr;
     int ar2 = 0;
     // six members over direct P2P (DS4_AR6_P2P; ds4_ar6.cuh): null unless this group's decode rows go that way, and
-    // then allreduce() takes it whenever the call fits (a shape it does not, or a launch that fails, falls back)
+    // then allreduce() takes it whenever the call fits.  A shape it does not take is the same answer on every member
+    // and falls back as it always did; a failure on one rank does not (it would hang the other five)
     Ar6Group* ar6 = nullptr;
 };
 constexpr int kArBlocks = 64;

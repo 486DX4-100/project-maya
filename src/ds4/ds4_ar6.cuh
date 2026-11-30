@@ -6,6 +6,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -13,9 +14,24 @@
 namespace maya::ds4 {
 
 constexpr int kAr6MaxGpus = 6;
+constexpr int kAr6MaxRanks = kAr6MaxGpus;
 constexpr int kAr6Slots = 8;           // power of two, 4 or more: slot = seq & (kAr6Slots - 1)
 constexpr int kAr6Threads = 256;       // one block a call, as the bench's
 constexpr int kAr6TwoShotWire = 24576; // FP16 bytes on the wire: at most this Two-Shot WC, above Hier 2x3 (1S)
+constexpr unsigned long long kAr6TimeoutMs = 10000;   // DS4_AR6_TIMEOUT_MS (0: no deadline)
+
+/// One member's record of a wait that gave up.  Host-mapped memory, plain stores from the device (no device-side
+/// atomics to host memory: x86 PCIe hosts do not support them); each rank writes only its own entry.
+struct Ar6DiagEntry {
+    unsigned error = 0;      // 1: this rank's wait passed its deadline
+    unsigned stage = 0;      // 1 f1, 2 f2, 3 f3
+    unsigned seq = 0, algo = 0, expected = 0;
+    unsigned observed[kAr6MaxGpus] = {};
+    unsigned long long elapsed_ns = 0, timeout_ns = 0;
+};
+struct Ar6Diag {
+    Ar6DiagEntry rank[kAr6MaxGpus];
+};
 
 /// The six members' buffers as this rank sees them (its own at [rank]): inbox[slots][gpus][slice], mid and dst
 /// [slots][slice], three flag arrays [slots][gpus].
@@ -29,6 +45,8 @@ struct Ar6Table {
     int gpus = 0, rank = 0;
     int slice = 0;          // n_vec4 of the group's row (a writer's slice of a peer's inbox, a mid/dst row)
     int slot_mask = kAr6Slots - 1;
+    Ar6Diag* diag = nullptr;            // host-mapped: a wait that gives up records itself here
+    unsigned long long timeout_ns = 0;  // 0: a wait never gives up (DS4_AR6_TIMEOUT_MS=0)
 };
 
 struct Ar6Group {
@@ -40,6 +58,13 @@ struct Ar6Group {
     Ar6Table table[kAr6MaxGpus] = {};   // the launch on member d uses table[d]
     void* owned[kAr6MaxGpus][3] = {};   // what ar6_destroy frees: inbox, mid, dst
     uint32_t* owned_flags[kAr6MaxGpus] = {};   // f1|f2|f3 of that member, one block
+    // One strictly monotone counter a rank, spent only when this rank's call actually launches: the ring's seq can
+    // then never go backwards (one counter a group would have six host threads take six different values - and the
+    // six members must agree on the slot, so a per-rank counter is what keeps them in step call for call).
+    std::atomic<unsigned> rank_seq[kAr6MaxRanks] = {};
+    std::atomic<bool> dead{false};        // a per-rank defect: no other transport may take this rank's call
+    mutable std::atomic<bool> reported{false};   // (the failure line went to stderr once)
+    Ar6Diag* diag = nullptr;              // cudaHostAlloc(Mapped|Portable), one entry a rank
     bool ready = false;
     double mb = 0;          // per GPU
 };
@@ -53,9 +78,18 @@ int ar6_algo();
 Ar6Group* ar6_create(const std::vector<int>& ids, int max_elems, int slots, std::string& err);
 void ar6_destroy(Ar6Group* g);
 
-/// x (n floats, n % 8 == 0, n <= max_elems) -> the six members' sum in place.  seq is the group's counter, the same
-/// on every member and one step a call.  false: this call cannot go over the transport (a shape it does not take, or
-/// a launch that failed) - the caller uses ar_rs16_kernel then.
-bool allreduce_ar6(float* x, int n, Ar6Group& g, int mi, unsigned seq, cudaStream_t s);
+/// What one call did: kLaunched (the kernel is on the stream), kNotAr6 (the shape this transport does not take - the
+/// same answer on every member, so the caller may use its other transport), kFailed (this rank's call could not go
+/// over this transport: sticky, and mixing transports inside a group would hang - the caller must stop).
+enum class Ar6Call { kLaunched, kNotAr6, kFailed };
+
+/// x (n floats, n % 8 == 0, n <= max_elems) -> the six members' sum in place.  The sequence is this rank's own
+/// counter (g.rank_seq[mi]), spent after the deterministic checks below and so identical on every member call for
+/// call.  A wait that passes its deadline records itself in g.diag and the kernel returns (no endless spin).
+Ar6Call allreduce_ar6(float* x, int n, Ar6Group& g, int mi, cudaStream_t s);
+/// Sticky: a rank failed to launch, or a wait timed out - the group's sums are invalid, the model must be reloaded.
+bool ar6_failed(const Ar6Group& g);
+/// One AR6_TIMEOUT line per failing rank (empty: nothing failed), read from the host-mapped diagnostics.
+std::string ar6_failure_text(const Ar6Group& g);
 
 }  // namespace maya::ds4

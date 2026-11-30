@@ -1,6 +1,6 @@
 // ds4_ar6_test: the DS4_AR6_P2P transport alone, on six GPUs, through the same allreduce_ar6() the engine calls.
 //   * T = 1, 2, 3, 5, 8, 16 at D = 5120 (10 KB .. 160 KB of FP16 on the wire), 32 consecutive calls a size (the
-//     four slots wrap eight times: a stale L1 line or a lost flag shows up as a mismatch within those),
+//     eight slots wrap four times: a stale L1 line or a lost flag shows up as a mismatch within those),
 //   * dyadic values (every partial, every intermediate sum exact in FP16): max_err must be 0.0 - routing, chunk
 //     boundaries and the flag protocol's correctness,
 //   * N(0,1) values against the same rounding emulated on the host (each partial rounded, member order for
@@ -108,7 +108,6 @@ int main() {
     std::mt19937 rng(12345);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     const int sizes[] = {1, 2, 3, 5, 8, 16};
-    unsigned seq = 0;
     int bad = 0;
 
     std::printf("%-4s %-8s %-9s %-10s %-10s %-10s %-10s %-10s\n", "T", "wire", "algo", "max_err(dy)",
@@ -128,10 +127,9 @@ int main() {
                 CK(cudaSetDevice(m));
                 CK(cudaMemcpyAsync(x[m], host.data(), (size_t) n * 4, cudaMemcpyHostToDevice, st[m]));
             }
-            ++seq;
             for (int m = 0; m < kG; ++m) {
                 CK(cudaSetDevice(m));
-                if (!allreduce_ar6(x[m], n, *g, m, seq, st[m])) {
+                if (allreduce_ar6(x[m], n, *g, m, st[m]) != maya::ds4::Ar6Call::kLaunched) {
                     std::fprintf(stderr, "allreduce_ar6 refused T=%d\n", T);
                     return 1;
                 }
@@ -158,10 +156,9 @@ int main() {
                 CK(cudaSetDevice(m));
                 CK(cudaMemcpyAsync(x[m], part[(size_t) m].data(), (size_t) n * 4, cudaMemcpyHostToDevice, st[m]));
             }
-            ++seq;
             for (int m = 0; m < kG; ++m) {
                 CK(cudaSetDevice(m));
-                if (!allreduce_ar6(x[m], n, *g, m, seq, st[m])) { std::fprintf(stderr, "allreduce_ar6 refused T=%d\n", T); return 1; }
+                if (allreduce_ar6(x[m], n, *g, m, st[m]) != maya::ds4::Ar6Call::kLaunched) { std::fprintf(stderr, "allreduce_ar6 refused T=%d\n", T); return 1; }
             }
             for (int m = 0; m < kG; ++m) {
                 CK(cudaSetDevice(m));
@@ -187,10 +184,9 @@ int main() {
             CK(cudaStreamSynchronize(st[m]));
         }
         for (int it = 0; it < warm; ++it) {
-            ++seq;
             for (int m = 0; m < kG; ++m) {
                 CK(cudaSetDevice(m));
-                if (!allreduce_ar6(x[m], n, *g, m, seq, st[m])) return 1;
+                if (allreduce_ar6(x[m], n, *g, m, st[m]) != maya::ds4::Ar6Call::kLaunched) return 1;
             }
         }
         for (int m = 0; m < kG; ++m) {
@@ -199,10 +195,9 @@ int main() {
         }
         const auto t0 = std::chrono::steady_clock::now();
         for (int it = 0; it < meas; ++it) {
-            ++seq;
             for (int m = 0; m < kG; ++m) {
                 CK(cudaSetDevice(m));
-                if (!allreduce_ar6(x[m], n, *g, m, seq, st[m])) return 1;
+                if (allreduce_ar6(x[m], n, *g, m, st[m]) != maya::ds4::Ar6Call::kLaunched) return 1;
             }
         }
         for (int m = 0; m < kG; ++m) {

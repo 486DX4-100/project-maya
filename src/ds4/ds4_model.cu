@@ -4830,15 +4830,22 @@ struct Model::Impl {
                 std::vector<int> ar6_ids;
                 for (int m : G.mem) ar6_ids.push_back(devs[(size_t) m].id);
                 std::string ar6_err;
-                G.ar.ar6 = ar6_create(ar6_ids, (int) G.ar.stride, G.ar.slots, ar6_err);
+                // the ring's own slots (8: 4 was the minimum, and two calls a layer came back to the same slot after
+                // two layers - the fallback's G.ar.slots stays 4, its flags are its own)
+                G.ar.ar6 = ar6_create(ar6_ids, (int) G.ar.stride, kAr6Slots, ar6_err);
                 if (G.ar.ar6 == nullptr)
                     std::fprintf(stderr, "ds4: DS4_AR6_P2P: the six-member group stays host-mapped (%s)\n",
                                  ar6_err.c_str());
-                else
+                else {
+                    const std::string tmo = G.ar.ar6->table[0].timeout_ns != 0
+                                                ? std::to_string(G.ar.ar6->table[0].timeout_ns / 1000000ull) + " ms"
+                                                : std::string("off");
                     std::fprintf(stderr,
                                  "ds4: DS4_AR6_P2P: %.1f MB a GPU on CUDA%d..%d, Two-Shot WC up to %d KB on the "
-                                 "wire, Hier 2x3 (1S) above (algo %d)\n",
-                                 G.ar.ar6->mb, G.ar.ar6->ids[0], G.ar.ar6->ids[5], kAr6TwoShotWire >> 10, ar6_algo());
+                                 "wire, Hier 2x3 (1S) above (algo %d), %d slots, timeout %s\n",
+                                 G.ar.ar6->mb, G.ar.ar6->ids[0], G.ar.ar6->ids[5], kAr6TwoShotWire >> 10, ar6_algo(),
+                                 G.ar.ar6->slots, tmo.c_str());
+                }
             }
             // 5 members or more: a chunk's sums by the host (DS4_AR_HOST: the members from which, 0 off; threads
             // DS4_AR_HOST_THREADS, 32) - unless DS4_AR_DMA=0 (chunk_allreduce_on: the kernels' own sums then)
@@ -23419,6 +23426,13 @@ struct Model::Impl {
         unsigned* hcc = d.hc_cnt + (hs ? kWin : 0);         // (its counters: the stream's own)
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
         const ArGroup& ag = groups[(size_t) L0.grp].ar;
+        // a six-member sum that gave up (a wait past its deadline) or never launched: the layer's rows are invalid, and
+        // the rest of this run with them - stop here rather than feed the next layer sums that never arrived
+        if (ag.ar6 != nullptr && ar6_failed(*ag.ar6)) {
+            err = ar6_failure_text(*ag.ar6);
+            if (err.empty()) err = "ar6 all-reduce failed; model state invalid, reload required";
+            return false;
+        }
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         // (DS4_MULTI_ATTN: a multi step's rows' attention in one launch a step - attn_multi - where each conversation's
         //  rows are one run)

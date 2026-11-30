@@ -5535,10 +5535,13 @@ bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, uns
 }
 void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s) {
     const int slot = (int) (seq % (unsigned) a.slots);
-    // six members over their direct links (DS4_AR6_P2P=1): Two-Shot WC or Hier 2x3, FP16 on the wire.  false - a
-    // shape it does not take - and the host-mapped reduce-scatter below takes the call, as it always did
+    // six members over their direct links (DS4_AR6_P2P=1): Two-Shot WC or Hier 2x3, FP16 on the wire.  kNotAr6 - a
+    // shape it does not take, the same answer on every member - and the host-mapped reduce-scatter below takes the
+    // call, as it always did.  kFailed: this rank's own defect (no launch, a wait that gave up).  Another transport
+    // for that one rank is exactly what would hang the other five, so the call is dropped and the model stops.
     if (a.ar6 != nullptr) {
-        if (allreduce_ar6(x, n, *a.ar6, mi, seq, s)) return;
+        const Ar6Call r = allreduce_ar6(x, n, *a.ar6, mi, s);
+        if (r != Ar6Call::kNotAr6) return;
         (void) cudaGetLastError();
     }
     if (a.nm == 2 && a.ar2 > 0 && a.pflags != nullptr) {   // (DS4_AR2: the put and the sums in one pipelined launch)
