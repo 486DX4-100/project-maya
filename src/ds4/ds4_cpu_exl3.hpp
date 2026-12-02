@@ -47,6 +47,10 @@ struct Exl3Lane {
     // DS4_CPU_SPLIT_COLS: the threads a node's batch runs on (its pool's, the caller's included on node 0's), from
     // which a small call's pieces are cut by columns too (exl3_split_runs); 0: every piece whole, as before
     int split_w = 0;
+    // DS4_CPU_SPLIT_DOWN: the same threads for the down's pieces alone (gate / up whole): cutting gate / up was measured
+    // ~10% slower (a run reads 384 columns of a tile row, its 128-input block prepared per run), the down's cut keeps
+    // 640-column runs.  0: off (with split_w 0, every piece whole)
+    int split_down_w = 0;
 };
 
 /// DS4_CPU_SPLIT_COLS: the column runs each piece of a step is cut into, for `jobs` uncut jobs of a node's batch (the
@@ -77,11 +81,13 @@ inline int exl3_split_runs(int jobs, int threads, int bands) {
 /// exl3_experts with each gate / up piece cut into R0 runs of node X's columns and each down piece into R2 runs
 /// (DS4_CPU_SPLIT_COLS, exl3_split_runs): steps 0 and 2 have R0 / R2 times the jobs, each one run of its piece
 /// (exl3_cpu_rows_acc_cols_n); steps 1 and 3, the flow's order and its waits are exl3_experts', the counters counting
-/// the runs.  A gate / up run prepares its piece's two input blocks of each token on its own stack (the same function
-/// of the same inputs: the same values) and reads the piece's slices from 0 there, the run-0 job alone storing the
-/// blocks' sums for step 1, so no job reads what another writes but through the steps' order or the counters.  Each
-/// column's sums are the uncut piece's in the same order, and steps 1 / 3 add the pieces in the same order: the
-/// outputs are exl3_experts' uncut ones, bit for bit (tests/ds4_cpu_split_test.cpp)
+/// the runs.  R0 = 1 (DS4_CPU_SPLIT_DOWN) keeps steps 0 and 1 as exl3_experts': one run a piece, the whole of node X's
+/// columns, the same jobs and the same counters as the uncut schedule.  A gate / up run prepares its piece's two input
+/// blocks of each token on its own stack (the same function of the same inputs: the same values) and reads the piece's
+/// slices from 0 there, the run-0 job alone storing the blocks' sums for step 1, so no job reads what another writes
+/// but through the steps' order or the counters.  Each column's sums are the uncut piece's in the same order, and steps
+/// 1 / 3 add the pieces in the same order: the outputs are exl3_experts' uncut ones, bit for bit
+/// (tests/ds4_cpu_split_test.cpp)
 template <class Part, class Nodes, class Phase>
 void exl3_experts_cols(const Exl3Lane& c, const float* x, size_t ldx, const LaneEnt* ents, int ne, const Part& part,
                        const Nodes& nodes, const Phase& phase, bool flow, int R0, int R2) {
@@ -241,13 +247,14 @@ void exl3_experts_cols(const Exl3Lane& c, const float* x, size_t ldx, const Lane
 /// The entries' outputs into lane.yd (row slot0 + i: entry's i-th token, unweighted).  part(e, X, r): node X's piece
 /// of expert e's matrix r (0 gate, 1 up, 2 down); nodes(n, f, step): f[X](0 .. n - 1) on node X's pool, every node at
 /// once, returning when all are done (step: 0..3 the steps' batches, -1 flow's).  phase(i): called after step i (steps).
-/// c.split_w > 1 (DS4_CPU_SPLIT_COLS) and a call small enough for a cut to pay: exl3_experts_cols, the same bits.
+/// c.split_w > 1 (DS4_CPU_SPLIT_COLS) and a call small enough for a cut to pay: exl3_experts_cols, the same bits;
+/// c.split_down_w > 1 (DS4_CPU_SPLIT_DOWN): the same for the down's pieces alone (R0 = 1: gate / up whole).
 template <class Part, class Nodes, class Phase>
 void exl3_experts(const Exl3Lane& c, const float* x, size_t ldx, const LaneEnt* ents, int ne, const Part& part,
                   const Nodes& nodes, const Phase& phase, bool flow) {
-    if (c.split_w > 1) {
-        const int R0 = exl3_split_runs(ne * 2 * (c.E / 256), c.split_w, c.FF / c.NH / 128);
-        const int R2 = exl3_split_runs(ne * (c.FF / 128), c.split_w, c.E / c.NH / 128);
+    if (c.split_w > 1 || c.split_down_w > 1) {
+        const int R0 = c.split_w > 1 ? exl3_split_runs(ne * 2 * (c.E / 256), c.split_w, c.FF / c.NH / 128) : 1;
+        const int R2 = c.split_down_w > 1 ? exl3_split_runs(ne * (c.FF / 128), c.split_down_w, c.E / c.NH / 128) : 1;
         if (R0 > 1 || R2 > 1) return exl3_experts_cols(c, x, ldx, ents, ne, part, nodes, phase, flow, R0, R2);
     }
     namespace kc = maya::kernels::cpu;

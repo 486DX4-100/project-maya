@@ -10356,6 +10356,13 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: CPU lane: %d threads, MXFP4 rows %s (%s)\n", nthr, gg::mx_tier_name(gg::mx_tier()),
                          gg::mx_tier_report());
         }
+        // DS4_CPU_SPLIT_DOWN=1: a call of few experts has its down pieces cut by columns (the gate / up whole;
+        // ds4_cpu_exl3.hpp, DS4_CPU_SPLIT_COLS cuts both) - the same sums, the same bits
+        if (const char* v = ds4_env("DS4_CPU_SPLIT_DOWN"); v != nullptr && std::atoi(v) != 0)
+            std::fprintf(stderr, "ds4: CPU lane: DS4_CPU_SPLIT_DOWN=1, a small call's down pieces cut by columns%s",
+                         ds4_env("DS4_CPU_SPLIT_COLS") != nullptr && std::atoi(ds4_env("DS4_CPU_SPLIT_COLS")) != 0
+                             ? " (gate / up too: DS4_CPU_SPLIT_COLS=1)\n"
+                             : "\n");
     }
     // The CPU lane's configuration measured on this host, once its experts are placed: each of lane_cfgs() times the
     // same calls - 4 CPU-lane experts of one token, as a decode step's layer hands the lane, going round 24 experts of
@@ -12310,15 +12317,23 @@ struct Model::Impl {
         // DS4_CPU_SPLIT_COLS=1 (MAYA_DS4_CPU_SPLIT_COLS): a call of few entries (a decoded token's one or two experts a
         // layer) has its gate / up and down pieces cut by columns too, so more of the lane's threads share it
         // (ds4_cpu_exl3.hpp, exl3_split_runs: the threads of the smallest node's batch) - every sum the same, bit for
-        // bit.  Off by default until measured
+        // bit.  DS4_CPU_SPLIT_DOWN=1 (MAYA_DS4_CPU_SPLIT_DOWN): the down's pieces alone (the gate / up whole: its cut
+        // was measured slower), with or without DS4_CPU_SPLIT_COLS.  Off by default until measured
         static const bool split_cols = [] {
             const char* v = ds4_env("DS4_CPU_SPLIT_COLS");
             return v != nullptr && std::atoi(v) != 0;
         }();
+        static const bool split_down = [] {
+            const char* v = ds4_env("DS4_CPU_SPLIT_DOWN");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
         c.split_w = 0;
-        if (split_cols) {
-            c.split_w = pools[0]->size();   // (node 0's workers and the caller, the others' workers)
-            for (int X = 1; X < NH; ++X) c.split_w = std::min(c.split_w, pools[(size_t) X]->size() - 1);
+        c.split_down_w = 0;
+        if (split_cols || split_down) {
+            int w = pools[0]->size();   // (node 0's workers and the caller, the others' workers)
+            for (int X = 1; X < NH; ++X) w = std::min(w, pools[(size_t) X]->size() - 1);
+            if (split_cols) c.split_w = w;                     // (DS4_CPU_SPLIT_COLS: both pieces, as it always cut them)
+            if (split_cols || split_down) c.split_down_w = w;   // (the down's alone unless DS4_CPU_SPLIT_COLS too)
         }
         auto part = [&](int e, int X, int r) {
             const uint8_t* b = l.hh[(size_t) e][(size_t) X];
@@ -12344,10 +12359,12 @@ struct Model::Impl {
             int rows = 0;
             for (const Ent& en : ents) rows = std::max(rows, en.slot0 + en.n);
             std::vector<float> fl(c_yd.begin(), c_yd.begin() + (size_t) rows * E);
-            const int split_w = c.split_w;
+            const int split_w = c.split_w, split_down_w = c.split_down_w;
             c.split_w = 0;
+            c.split_down_w = 0;
             exl3_experts(c, x, ldx, ents.data(), ne, part, nodes, phase, false);
             c.split_w = split_w;
+            c.split_down_w = split_down_w;
             const bool bad = std::memcmp(fl.data(), c_yd.data(), fl.size() * 4) != 0;
             static std::atomic<long long> calls{0}, diffs{0};
             if (bad) ++diffs;
