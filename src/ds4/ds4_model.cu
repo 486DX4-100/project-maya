@@ -2729,6 +2729,13 @@ struct Model::Impl {
     // conversation asks (set_ablate): a pass of one conversation by its setting, a multi pass's rows (wp.nrow) each by
     // their own - a run of rows of one setting at a time; the kernel is a block a row, so a row comes out the same
     // whatever else the launch holds, and a row left out is not touched
+    bool ablate_active(const Dev& d, int T, const WinPlan& wp) const {
+        if (d.abl_r == nullptr || abl_on.empty()) return false;
+        if (wp.nrow <= 0 || wp.nrow != T) return abl_on[(size_t) abl_seq()] != 0;
+        for (int t = 0; t < T; ++t)
+            if (abl_row(wp.rseq[t])) return true;
+        return false;
+    }
     void ablate(const Dev& d, float* y, int T, const WinPlan& wp, cudaStream_t s) const {
         if (d.abl_r == nullptr || abl_on.empty()) return;
         if (wp.nrow <= 0 || wp.nrow != T) {
@@ -18158,6 +18165,11 @@ struct Model::Impl {
             return false;
         int cur = d_dev;   // the device the block's rows are on
         std::vector<char> handed(devs.size(), 0);   // (DS4_DECODE_TRIM 8: a device's one block hand-off region)
+        static const bool draft_p2p = [] {
+            const char* e = std::getenv("DS4_DRAFT_P2P");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        const bool p2p_ok = draft_p2p && groups[(size_t) devs[(size_t) head_dev].grp].ar.ar6 != nullptr;
         for (int i = 0; i < g.n_mtp; ++i) {
             Layer& l = L[(size_t) (g.nl + i)];
             if (l.dev != cur && (decode_trim & 8) && !handed[(size_t) cur] && devs[(size_t) cur].dhand != nullptr) {
@@ -18186,18 +18198,26 @@ struct Model::Impl {
                 handed[(size_t) cur] = 1;
                 cur = l.dev;
             }
-            if (l.dev != cur) {   // (DS4_DRAFT_DEV: the next block on another card - its rows through pinned host memory,
-                Dev& a = devs[(size_t) cur];   //  as a layer split's groups hand theirs: h, then pre)
+            if (l.dev != cur) {   // (DS4_DRAFT_DEV: direct P2P when AR6 enabled, else pinned host bounce)
+                Dev& a = devs[(size_t) cur];
                 Dev& b = devs[(size_t) l.dev];
                 const size_t nh = (size_t) T * H * D * 4, np = (size_t) T * 8 * 4;
                 cudaSetDevice(a.id);
-                CK(cudaMemcpyAsync(a.bounce, a.h, nh, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaMemcpyAsync(a.bounce + nh, a.pre, np, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaEventRecord(a.ev_out, a.st));
-                cudaSetDevice(b.id);
-                CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
-                CK(cudaMemcpyAsync(b.h, a.bounce, nh, cudaMemcpyHostToDevice, b.st));
-                CK(cudaMemcpyAsync(b.pre, a.bounce + nh, np, cudaMemcpyHostToDevice, b.st));
+                if (p2p_ok) {
+                    CK(cudaMemcpyPeerAsync(b.h, b.id, a.h, a.id, nh, a.st));
+                    CK(cudaMemcpyPeerAsync(b.pre, b.id, a.pre, a.id, np, a.st));
+                    CK(cudaEventRecord(a.ev_out, a.st));
+                    cudaSetDevice(b.id);
+                    CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
+                } else {
+                    CK(cudaMemcpyAsync(a.bounce, a.h, nh, cudaMemcpyDeviceToHost, a.st));
+                    CK(cudaMemcpyAsync(a.bounce + nh, a.pre, np, cudaMemcpyDeviceToHost, a.st));
+                    CK(cudaEventRecord(a.ev_out, a.st));
+                    cudaSetDevice(b.id);
+                    CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
+                    CK(cudaMemcpyAsync(b.h, a.bounce, nh, cudaMemcpyHostToDevice, b.st));
+                    CK(cudaMemcpyAsync(b.pre, a.bounce + nh, np, cudaMemcpyHostToDevice, b.st));
+                }
                 cur = l.dev;
             }
             Dev& db = devs[(size_t) cur];
@@ -18239,6 +18259,8 @@ struct Model::Impl {
                 px.dst[0] = dl.dhand + dhand_x();
                 px.bytes[0] = (size_t) T * D * 4;
                 xfer_put(px, dl.dhand_flag, xsq, dl.xcnt, dl.st);
+            } else if (p2p_ok) {
+                CK(cudaEventRecord(dl.ev_out, dl.st));
             } else {
                 CK(cudaMemcpyAsync(dl.bounce, dl.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, dl.st));
                 CK(cudaEventRecord(dl.ev_out, dl.st));
@@ -18247,7 +18269,10 @@ struct Model::Impl {
         if (cur != head_dev) {
             cudaSetDevice(hd.id);
             if (xh) get_x(hd, hd.x);
-            else {
+            else if (p2p_ok) {
+                CK(cudaStreamWaitEvent(hd.st, dl.ev_out, 0));
+                CK(cudaMemcpyPeerAsync(hd.x, hd.id, dl.x, dl.id, (size_t) T * D * 4, hd.st));
+            } else {
                 CK(cudaStreamWaitEvent(hd.st, dl.ev_out, 0));
                 CK(cudaMemcpyAsync(hd.x, dl.bounce, (size_t) T * D * 4, cudaMemcpyHostToDevice, hd.st));
             }
@@ -18263,7 +18288,10 @@ struct Model::Impl {
             Dev& e = devs[(size_t) hg[(size_t) m]];
             cudaSetDevice(e.id);
             if (m > 0 && &e != &dl && xh) get_x(e, e.ao);
-            else if (m > 0 && &e != &dl) {
+            else if (m > 0 && &e != &dl && p2p_ok) {
+                CK(cudaStreamWaitEvent(e.st, dl.ev_out, 0));
+                CK(cudaMemcpyPeerAsync(e.ao, e.id, dl.x, dl.id, (size_t) T * D * 4, e.st));
+            } else if (m > 0 && &e != &dl) {
                 CK(cudaStreamWaitEvent(e.st, dl.ev_out, 0));
                 CK(cudaMemcpyAsync(e.ao, dl.bounce, (size_t) T * D * 4, cudaMemcpyHostToDevice, e.st));
             } else   // (the lead's x came from the last block's device above; a member that is that device: its own)
@@ -18472,6 +18500,11 @@ struct Model::Impl {
         int cur = d_dev;   // the device the blocks' rows are on
         std::vector<char> handed(devs.size(), 0);   // (DS4_DECODE_TRIM 8: a device's one block hand-off region)
         const size_t nh = (size_t) NR * H * D * 4, np = (size_t) NR * 8 * 4;
+        static const bool draft_p2p = [] {
+            const char* e = std::getenv("DS4_DRAFT_P2P");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        const bool p2p_ok = draft_p2p && groups[(size_t) devs[(size_t) head_dev].grp].ar.ar6 != nullptr;
         for (int i = 0; i < g.n_mtp; ++i) {
             Layer& l = L[(size_t) (g.nl + i)];
             if (l.dev != cur && (decode_trim & 8) && !handed[(size_t) cur] && devs[(size_t) cur].dhand != nullptr) {
@@ -18497,17 +18530,25 @@ struct Model::Impl {
                 handed[(size_t) cur] = 1;
                 cur = l.dev;
             }
-            if (l.dev != cur) {   // (DS4_DRAFT_DEV: the next block on another card, through pinned host memory)
+            if (l.dev != cur) {   // (DS4_DRAFT_DEV: direct P2P when AR6 enabled, else pinned host bounce)
                 Dev& a = devs[(size_t) cur];
                 Dev& b = devs[(size_t) l.dev];
                 cudaSetDevice(a.id);
-                CK(cudaMemcpyAsync(a.bounce, a.h, nh, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaMemcpyAsync(a.bounce + nh, a.pre, np, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaEventRecord(a.ev_out, a.st));
-                cudaSetDevice(b.id);
-                CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
-                CK(cudaMemcpyAsync(b.h, a.bounce, nh, cudaMemcpyHostToDevice, b.st));
-                CK(cudaMemcpyAsync(b.pre, a.bounce + nh, np, cudaMemcpyHostToDevice, b.st));
+                if (p2p_ok) {
+                    CK(cudaMemcpyPeerAsync(b.h, b.id, a.h, a.id, nh, a.st));
+                    CK(cudaMemcpyPeerAsync(b.pre, b.id, a.pre, a.id, np, a.st));
+                    CK(cudaEventRecord(a.ev_out, a.st));
+                    cudaSetDevice(b.id);
+                    CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
+                } else {
+                    CK(cudaMemcpyAsync(a.bounce, a.h, nh, cudaMemcpyDeviceToHost, a.st));
+                    CK(cudaMemcpyAsync(a.bounce + nh, a.pre, np, cudaMemcpyDeviceToHost, a.st));
+                    CK(cudaEventRecord(a.ev_out, a.st));
+                    cudaSetDevice(b.id);
+                    CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
+                    CK(cudaMemcpyAsync(b.h, a.bounce, nh, cudaMemcpyHostToDevice, b.st));
+                    CK(cudaMemcpyAsync(b.pre, a.bounce + nh, np, cudaMemcpyHostToDevice, b.st));
+                }
                 cur = l.dev;
             }
             if (!layer(l, 0, 0, NR, dp, err)) return false;
@@ -18536,6 +18577,8 @@ struct Model::Impl {
                 px.dst[0] = dl.dhand + dhand_x();
                 px.bytes[0] = nx;
                 xfer_put(px, dl.dhand_flag, xsq, dl.xcnt, dl.st);
+            } else if (p2p_ok) {
+                CK(cudaEventRecord(dl.ev_out, dl.st));
             } else {
                 CK(cudaMemcpyAsync(dl.bounce, dl.x, nx, cudaMemcpyDeviceToHost, dl.st));
                 CK(cudaEventRecord(dl.ev_out, dl.st));
@@ -18544,7 +18587,10 @@ struct Model::Impl {
         if (cur != head_dev) {
             cudaSetDevice(hd.id);
             if (xh) get_x(hd, hd.x);
-            else {
+            else if (p2p_ok) {
+                CK(cudaStreamWaitEvent(hd.st, dl.ev_out, 0));
+                CK(cudaMemcpyPeerAsync(hd.x, hd.id, dl.x, dl.id, nx, hd.st));
+            } else {
                 CK(cudaStreamWaitEvent(hd.st, dl.ev_out, 0));
                 CK(cudaMemcpyAsync(hd.x, dl.bounce, nx, cudaMemcpyHostToDevice, hd.st));
             }
@@ -18556,7 +18602,10 @@ struct Model::Impl {
             Dev& e = devs[(size_t) hg[(size_t) m]];
             cudaSetDevice(e.id);
             if (m > 0 && &e != &dl && xh) get_x(e, e.ao);
-            else if (m > 0 && &e != &dl) {
+            else if (m > 0 && &e != &dl && p2p_ok) {
+                CK(cudaStreamWaitEvent(e.st, dl.ev_out, 0));
+                CK(cudaMemcpyPeerAsync(e.ao, e.id, dl.x, dl.id, nx, e.st));
+            } else if (m > 0 && &e != &dl) {
                 CK(cudaStreamWaitEvent(e.st, dl.ev_out, 0));
                 CK(cudaMemcpyAsync(e.ao, dl.bounce, nx, cudaMemcpyHostToDevice, e.st));
             } else
@@ -23642,7 +23691,7 @@ struct Model::Impl {
                     if (NHL == 0) CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));
                     allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
                 }
-            } else if (ar_post && !hs && (d.abl_r == nullptr || abl_on.empty())) {
+            } else if (ar_post && !hs && !ablate_active(d, T, wp)) {
                 HcPost hp;
                 hp.res = d.h;
                 hp.post = d.a_post;
@@ -23930,7 +23979,7 @@ struct Model::Impl {
             if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
             // (DS4_LATE_POST: the add and hc_post in one launch - works with hc_side once hc_done is waited, no ablation)
             bool lp = false;
-            if (late && late_post_on && (d.abl_r == nullptr || abl_on.empty())) {
+            if (late && late_post_on && !ablate_active(d, T, wp)) {
                 HcPost hp;
                 hp.res = d.h;
                 hp.post = d.f_post;
