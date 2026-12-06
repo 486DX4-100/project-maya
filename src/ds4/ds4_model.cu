@@ -23862,9 +23862,10 @@ struct Model::Impl {
                 if (ps != nullptr) wait_seq_pf(&resps[slot].seq, sq, *ps, d.pf_stop, ++d.pf_tok, d.pf_blocks, s);
                 else wait_seq(&resps[slot].seq, sq, s);
             }
-            // (DS4_LATE_POST: the add and hc_post in one launch - no hc_side, no ablation)
+            if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
+            // (DS4_LATE_POST: the add and hc_post in one launch - works with hc_side once hc_done is waited, no ablation)
             bool lp = false;
-            if (late && late_post_on && !hs && (d.abl_r == nullptr || abl_on.empty())) {
+            if (late && late_post_on && (d.abl_r == nullptr || abl_on.empty())) {
                 HcPost hp;
                 hp.res = d.h;
                 hp.post = d.f_post;
@@ -23875,7 +23876,6 @@ struct Model::Impl {
                 lp = late_post(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, hp, s);
             }
             if (late && !lp) add_part_rows(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, s);
-            if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
             ablate(d, d.moe_out, T, wp, s);
             if (!lp) hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
