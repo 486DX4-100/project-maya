@@ -296,6 +296,212 @@ __global__ void __launch_bounds__(kAr6Threads) ar6_hier_kernel(Ar6Table t, float
     (void) hier_step(t, x, n_vec4, seq, start, &aborted);
 }
 
+__device__ __forceinline__ bool ar6_wait_one(const uint32_t* my, uint32_t seq, const Ar6Table& t, unsigned stage,
+                                             unsigned algo, int peer, unsigned long long start_ns, int* aborted) {
+    unsigned i = 0;
+    while ((int32_t) (ld_acquire_sys_u32(my) - seq) < 0) {
+        if (t.timeout_ns == 0 || (++i & 1023u) != 0u) continue;
+        if (*(const volatile int*) aborted != 0) return false;
+        const unsigned long long now = ar6_clock_ns();
+        if (now - start_ns < t.timeout_ns) continue;
+        if (atomicCAS(aborted, 0, 1) == 0 && t.diag != nullptr) {
+            Ar6DiagEntry& e = t.diag->rank[t.rank];
+            e.stage = stage;
+            e.algo = algo;
+            e.seq = seq;
+            e.expected = seq;
+            e.elapsed_ns = now - start_ns;
+            e.timeout_ns = t.timeout_ns;
+            for (int j = 0; j < t.gpus; ++j) e.observed[j] = 0;
+            if (peer >= 0 && peer < t.gpus) e.observed[peer] = ld_acquire_sys_u32(my);
+            __threadfence_system();
+            st_release_sys_u32((uint32_t*) &e.error, 1u);
+        }
+        return false;
+    }
+    return true;
+}
+
+__device__ __forceinline__ uint4 add_pack8(const uint4 u, const float* p) {
+    const float4 a = sat4(*(const float4*) p), b = sat4(*(const float4*) (p + 4));
+    Vec8Half v;
+    v.u4 = u;
+    const float2 f0 = __half22float2(v.h2[0]), f1 = __half22float2(v.h2[1]);
+    const float2 f2 = __half22float2(v.h2[2]), f3 = __half22float2(v.h2[3]);
+    Vec8Half o;
+    o.h2[0] = __floats2half2_rn(sat1(__fadd_rn(f0.x, a.x)), sat1(__fadd_rn(f0.y, a.y)));
+    o.h2[1] = __floats2half2_rn(sat1(__fadd_rn(f1.x, a.z)), sat1(__fadd_rn(f1.y, a.w)));
+    o.h2[2] = __floats2half2_rn(sat1(__fadd_rn(f2.x, b.x)), sat1(__fadd_rn(f2.y, b.y)));
+    o.h2[3] = __floats2half2_rn(sat1(__fadd_rn(f3.x, b.z)), sat1(__fadd_rn(f3.y, b.w)));
+    return o.u4;
+}
+
+// Multi-block 6-GPU Ring P2P chunk all-reduce (prefill, DS4_AR6_CHUNK_P2P=1):
+// 5 steps Reduce-Scatter + 5 steps All-Gather over 1-to-1 P2P links (~24 GB/s per GPU, 0 DDR4 RAM, 0 extra VRAM via
+// attached Chunk::y scratch buffers). Entry ready-handshake guarantees next's Chunk::y is free before writing.
+__global__ void __launch_bounds__(kAr6Threads) ar6_chunk_ring_kernel(Ar6Table t, float* __restrict__ x, int n_vec4,
+                                                                     uint32_t call_seq, uint32_t base_step) {
+    __shared__ int aborted;
+    if (threadIdx.x == 0) aborted = 0;
+    __syncthreads();
+    const int tid = threadIdx.x, bid = blockIdx.x, NB = gridDim.x;
+    const int G = t.gpus, r = t.rank;
+    const int next = (r + 1) % G;
+    const int prev = (r + G - 1) % G;
+    const unsigned long long start_ns = t.timeout_ns != 0 ? ar6_clock_ns() : 0;
+
+    // Entry handshake: tell prev our Chunk::y is free; wait for next's Chunk::y to be free before any P2P write.
+    if (tid == 0) {
+        st_release_sys_u32(t.crdy[prev] + bid, call_seq);
+        (void) ar6_wait_one(t.crdy[r] + bid, call_seq, t, 0, 3, next, start_ns, &aborted);
+    }
+    __syncthreads();
+    if (aborted) return;
+
+    const size_t blk_beg = ((size_t) bid * (size_t) n_vec4) / (size_t) NB;
+    const size_t blk_end = ((size_t) (bid + 1) * (size_t) n_vec4) / (size_t) NB;
+    const size_t blk_len = blk_end - blk_beg;
+    if (blk_len == 0) return;
+
+    const size_t per_blk_slot = t.chunk_slot_u4 / (size_t) NB;
+    const size_t max_chunk = per_blk_slot * (size_t) G;
+    uint32_t step = base_step;
+
+    for (size_t coff = 0; coff < blk_len; coff += max_chunk) {
+        const size_t clen = min(max_chunk, blk_len - coff);
+        const size_t cbase = blk_beg + coff;
+
+        auto seg_range = [&](int s, size_t& sbeg, int& slen) {
+            const size_t a = ((size_t) s * clen) / (size_t) G;
+            const size_t b = ((size_t) (s + 1) * clen) / (size_t) G;
+            sbeg = cbase + a;
+            slen = (int) (b - a);
+        };
+
+        // Reduce-Scatter hop 0: send own segment s = r to next
+        {
+            const uint32_t cur = ++step;
+            const int slot = (int) (cur & (uint32_t) (kAr6ChunkSlots - 1));
+            size_t sbeg; int slen;
+            seg_range(r, sbeg, slen);
+            uint4* __restrict__ dst = t.chunk_recv[next] + (size_t) slot * t.chunk_slot_u4 + (size_t) bid * per_blk_slot;
+            for (int i = tid; i < slen; i += blockDim.x) dst[i] = pack8(x + (sbeg + (size_t) i) * 8u);
+            __threadfence_system();
+            __syncthreads();
+            if (tid == 0) st_release_sys_u32(t.cstep[next] + slot * kAr6ChunkBlocks + bid, cur);
+        }
+
+        // Reduce-Scatter hops 1..4: recv from prev, add own x[s], forward to next
+        for (int k = 1; k < G - 1; ++k) {
+            const uint32_t prev_step = step;
+            const int prev_slot = (int) (prev_step & (uint32_t) (kAr6ChunkSlots - 1));
+            if (tid == 0)
+                (void) ar6_wait_one(t.cstep[r] + prev_slot * kAr6ChunkBlocks + bid, prev_step, t, 1, 3, prev, start_ns,
+                                    &aborted);
+            __syncthreads();
+            if (aborted) return;
+
+            const int s = (r - k + G) % G;
+            size_t sbeg; int slen;
+            seg_range(s, sbeg, slen);
+            const uint32_t cur = ++step;
+            const int cur_slot = (int) (cur & (uint32_t) (kAr6ChunkSlots - 1));
+            const uint4* __restrict__ src =
+                t.chunk_recv[r] + (size_t) prev_slot * t.chunk_slot_u4 + (size_t) bid * per_blk_slot;
+            uint4* __restrict__ dst =
+                t.chunk_recv[next] + (size_t) cur_slot * t.chunk_slot_u4 + (size_t) bid * per_blk_slot;
+            for (int i = tid; i < slen; i += blockDim.x) {
+                const uint4 u = ld_cg_u4(src + i);
+                dst[i] = add_pack8(u, x + (sbeg + (size_t) i) * 8u);
+            }
+            __threadfence_system();
+            __syncthreads();
+            if (tid == 0) st_release_sys_u32(t.cstep[next] + cur_slot * kAr6ChunkBlocks + bid, cur);
+        }
+
+        // Final RS + First AG hop: recv from prev, add own x[s_own], unpack to x AND forward to next
+        {
+            const uint32_t prev_step = step;
+            const int prev_slot = (int) (prev_step & (uint32_t) (kAr6ChunkSlots - 1));
+            if (tid == 0)
+                (void) ar6_wait_one(t.cstep[r] + prev_slot * kAr6ChunkBlocks + bid, prev_step, t, 2, 3, prev, start_ns,
+                                    &aborted);
+            __syncthreads();
+            if (aborted) return;
+
+            const int s = (r + 1) % G;
+            size_t sbeg; int slen;
+            seg_range(s, sbeg, slen);
+            const uint32_t cur = ++step;
+            const int cur_slot = (int) (cur & (uint32_t) (kAr6ChunkSlots - 1));
+            const uint4* __restrict__ src =
+                t.chunk_recv[r] + (size_t) prev_slot * t.chunk_slot_u4 + (size_t) bid * per_blk_slot;
+            uint4* __restrict__ dst =
+                t.chunk_recv[next] + (size_t) cur_slot * t.chunk_slot_u4 + (size_t) bid * per_blk_slot;
+            for (int i = tid; i < slen; i += blockDim.x) {
+                const uint4 u = ld_cg_u4(src + i);
+                const uint4 o = add_pack8(u, x + (sbeg + (size_t) i) * 8u);
+                dst[i] = o;
+                unpack8(o, x + (sbeg + (size_t) i) * 8u);
+            }
+            __threadfence_system();
+            __syncthreads();
+            if (tid == 0) st_release_sys_u32(t.cstep[next] + cur_slot * kAr6ChunkBlocks + bid, cur);
+        }
+
+        // All-Gather forward hops 1..4: recv from prev, unpack to x AND forward to next
+        for (int k = 1; k < G - 1; ++k) {
+            const uint32_t prev_step = step;
+            const int prev_slot = (int) (prev_step & (uint32_t) (kAr6ChunkSlots - 1));
+            if (tid == 0)
+                (void) ar6_wait_one(t.cstep[r] + prev_slot * kAr6ChunkBlocks + bid, prev_step, t, 3, 3, prev, start_ns,
+                                    &aborted);
+            __syncthreads();
+            if (aborted) return;
+
+            const int s = (r + 1 - k + G) % G;
+            size_t sbeg; int slen;
+            seg_range(s, sbeg, slen);
+            const uint32_t cur = ++step;
+            const int cur_slot = (int) (cur & (uint32_t) (kAr6ChunkSlots - 1));
+            const uint4* __restrict__ src =
+                t.chunk_recv[r] + (size_t) prev_slot * t.chunk_slot_u4 + (size_t) bid * per_blk_slot;
+            uint4* __restrict__ dst =
+                t.chunk_recv[next] + (size_t) cur_slot * t.chunk_slot_u4 + (size_t) bid * per_blk_slot;
+            for (int i = tid; i < slen; i += blockDim.x) {
+                const uint4 o = ld_cg_u4(src + i);
+                dst[i] = o;
+                unpack8(o, x + (sbeg + (size_t) i) * 8u);
+            }
+            __threadfence_system();
+            __syncthreads();
+            if (tid == 0) st_release_sys_u32(t.cstep[next] + cur_slot * kAr6ChunkBlocks + bid, cur);
+        }
+
+        // Final AG receive (no forward): recv last segment from prev and unpack to x
+        {
+            const uint32_t prev_step = step;
+            const int prev_slot = (int) (prev_step & (uint32_t) (kAr6ChunkSlots - 1));
+            if (tid == 0)
+                (void) ar6_wait_one(t.cstep[r] + prev_slot * kAr6ChunkBlocks + bid, prev_step, t, 4, 3, prev, start_ns,
+                                    &aborted);
+            __syncthreads();
+            if (aborted) return;
+
+            const int s = (r + 2) % G;
+            size_t sbeg; int slen;
+            seg_range(s, sbeg, slen);
+            const uint4* __restrict__ src =
+                t.chunk_recv[r] + (size_t) prev_slot * t.chunk_slot_u4 + (size_t) bid * per_blk_slot;
+            for (int i = tid; i < slen; i += blockDim.x) {
+                const uint4 o = ld_cg_u4(src + i);
+                unpack8(o, x + (sbeg + (size_t) i) * 8u);
+            }
+            __syncthreads();
+        }
+    }
+}
+
 bool env_on(const char* name) {
     const char* e = std::getenv(name);
     return e != nullptr && std::atoi(e) != 0;
@@ -304,6 +510,7 @@ bool env_on(const char* name) {
 }  // namespace
 
 bool ar6_enabled() { return env_on("DS4_AR6_P2P"); }
+bool ar6_chunk_enabled() { return env_on("DS4_AR6_CHUNK_P2P"); }
 
 int ar6_algo() {
     static const int a = [] {
@@ -339,6 +546,8 @@ Ar6Group* ar6_create(const std::vector<int>& ids, int max_elems, int slots, std:
     const size_t inbox_bytes = (size_t) slots * G * row_bytes;
     const size_t mid_bytes = (size_t) slots * row_bytes;
     const size_t flag_bytes = (size_t) slots * G * sizeof(uint32_t);
+    const size_t cflag_u32 = (size_t) kAr6ChunkBlocks + (size_t) kAr6ChunkSlots * kAr6ChunkBlocks;
+    const size_t cflag_bytes = cflag_u32 * sizeof(uint32_t);
 
     int cur = 0;
     if (cudaGetDevice(&cur) != cudaSuccess) {
@@ -400,22 +609,27 @@ Ar6Group* ar6_create(const std::vector<int>& ids, int max_elems, int slots, std:
         void* mid = nullptr;
         void* dst = nullptr;
         void* flags = nullptr;
+        void* cflags = nullptr;
         ok = cudaMalloc(&inbox, inbox_bytes) == cudaSuccess && cudaMalloc(&mid, mid_bytes) == cudaSuccess &&
              cudaMalloc(&dst, mid_bytes) == cudaSuccess && cudaMalloc(&flags, 3 * flag_bytes) == cudaSuccess &&
+             cudaMalloc(&cflags, cflag_bytes) == cudaSuccess &&
              cudaMemset(inbox, 0, inbox_bytes) == cudaSuccess && cudaMemset(mid, 0, mid_bytes) == cudaSuccess &&
-             cudaMemset(dst, 0, mid_bytes) == cudaSuccess && cudaMemset(flags, 0, 3 * flag_bytes) == cudaSuccess;
+             cudaMemset(dst, 0, mid_bytes) == cudaSuccess && cudaMemset(flags, 0, 3 * flag_bytes) == cudaSuccess &&
+             cudaMemset(cflags, 0, cflag_bytes) == cudaSuccess;
         if (ok) {
             g->owned[a][0] = inbox;
             g->owned[a][1] = mid;
             g->owned[a][2] = dst;
             g->owned_flags[a] = (uint32_t*) flags;
-            made += inbox_bytes + 2 * mid_bytes;
+            g->owned_cflags[a] = (uint32_t*) cflags;
+            made += inbox_bytes + 2 * mid_bytes + cflag_bytes;
         } else {
             (void) cudaGetLastError();
             if (inbox != nullptr) cudaFree(inbox);
             if (mid != nullptr) cudaFree(mid);
             if (dst != nullptr) cudaFree(dst);
             if (flags != nullptr) cudaFree(flags);
+            if (cflags != nullptr) cudaFree(cflags);
             err = "ar6: cudaMalloc/memset on CUDA" + std::to_string(ids[a]);
         }
     }
@@ -430,6 +644,7 @@ Ar6Group* ar6_create(const std::vector<int>& ids, int max_elems, int slots, std:
         t.gpus = G;
         t.rank = a;
         t.slice = (int) slice;
+        t.chunk_slot_u4 = 0;
         t.slot_mask = slots - 1;
         t.diag = g->diag;
         t.timeout_ns = tmo;
@@ -441,6 +656,9 @@ Ar6Group* ar6_create(const std::vector<int>& ids, int max_elems, int slots, std:
             t.f1[b] = f;
             t.f2[b] = f + flag_bytes / sizeof(uint32_t);
             t.f3[b] = f + 2 * (flag_bytes / sizeof(uint32_t));
+            uint32_t* cf = g->owned_cflags[b];
+            t.crdy[b] = cf;
+            t.cstep[b] = cf + kAr6ChunkBlocks;
         }
     }
     // CUDA loads a kernel at its first launch on a device (lazy loading), and beside a spinning peer that load can
@@ -451,6 +669,7 @@ Ar6Group* ar6_create(const std::vector<int>& ids, int max_elems, int slots, std:
         cudaFuncAttributes fa{};
         (void) cudaFuncGetAttributes(&fa, ar6_two_shot_kernel);
         (void) cudaFuncGetAttributes(&fa, ar6_hier_kernel);
+        (void) cudaFuncGetAttributes(&fa, ar6_chunk_ring_kernel);
         (void) cudaGetLastError();
     }
 #endif
@@ -469,6 +688,7 @@ void ar6_destroy(Ar6Group* g) {
         for (int k = 0; k < 3; ++k)
             if (g->owned[a][k] != nullptr) cudaFree(g->owned[a][k]);
         if (g->owned_flags[a] != nullptr) cudaFree(g->owned_flags[a]);
+        if (g->owned_cflags[a] != nullptr) cudaFree(g->owned_cflags[a]);
         (void) cudaGetLastError();
     }
     cudaSetDevice(cur);
@@ -518,6 +738,47 @@ Ar6Call allreduce_ar6(float* x, int n, Ar6Group& g, int mi, cudaStream_t s) {
     return Ar6Call::kLaunched;
 }
 
+void ar6_attach_chunk_bufs(Ar6Group& g, const std::vector<void*>& bufs, size_t bytes) {
+    if (!g.ready || (int) bufs.size() != g.gpus) return;
+    const size_t slot_u4 = (bytes / 16u) / (size_t) kAr6ChunkSlots;
+    if (slot_u4 < (size_t) kAr6ChunkBlocks) return;
+    for (int a = 0; a < g.gpus; ++a)
+        if (bufs[(size_t) a] == nullptr || (((uintptr_t) bufs[(size_t) a] & 15u) != 0)) return;
+    g.chunk_slot_u4 = slot_u4;
+    for (int a = 0; a < g.gpus; ++a) {
+        g.table[a].chunk_slot_u4 = slot_u4;
+        for (int b = 0; b < g.gpus; ++b) g.table[a].chunk_recv[b] = (uint4*) bufs[(size_t) b];
+    }
+}
+
+Ar6Call allreduce_ar6_chunk(float* x, int n, Ar6Group& g, int mi, cudaStream_t s) {
+    if (!g.ready || g.chunk_slot_u4 < (size_t) kAr6ChunkBlocks || x == nullptr || mi < 0 || mi >= g.gpus || n < 64 ||
+        (n & 7))
+        return Ar6Call::kNotAr6;
+    if (ar6_failed(g))
+        return Ar6Call::kFailed;
+    if (((uintptr_t) x & 31u) != 0) {
+        ar6_mark_dead(g, mi, n, 0, "chunk x is not 32-byte aligned");
+        return Ar6Call::kFailed;
+    }
+    const int n_vec4 = n / 8;
+    const int nb = kAr6ChunkBlocks;
+    const size_t max_blk_len = ((size_t) n_vec4 + (size_t) nb - 1u) / (size_t) nb;
+    const size_t per_blk_slot = g.chunk_slot_u4 / (size_t) nb;
+    const size_t max_chunk = per_blk_slot * (size_t) g.gpus;
+    const unsigned n_chunks = (unsigned) ((max_blk_len + max_chunk - 1u) / max_chunk);
+    const unsigned call_seq = g.chunk_call_seq[mi].fetch_add(1u, std::memory_order_relaxed) + 1u;
+    const unsigned base_step = g.chunk_step_seq[mi].fetch_add(n_chunks * (unsigned) (2 * (g.gpus - 1)),
+                                                             std::memory_order_relaxed);
+    ar6_chunk_ring_kernel<<<nb, kAr6Threads, 0, s>>>(g.table[mi], x, n_vec4, call_seq, base_step);
+    const cudaError_t le = cudaPeekAtLastError();
+    if (le != cudaSuccess) {
+        ar6_mark_dead(g, mi, n, call_seq, cudaGetErrorString(le));
+        return Ar6Call::kFailed;
+    }
+    return Ar6Call::kLaunched;
+}
+
 bool ar6_failed(const Ar6Group& g) {
     if (g.diag == nullptr) return g.dead.load(std::memory_order_relaxed);
     for (int r = 0; r < g.gpus; ++r)
@@ -535,7 +796,8 @@ std::string ar6_failure_text(const Ar6Group& g) {
         const Ar6DiagEntry& e = g.diag->rank[r];
         if (e.error == 0) continue;
         out += "AR6_TIMEOUT rank=" + std::to_string(r) + " seq=" + std::to_string(e.seq) + " stage=" +
-               std::to_string(e.stage) + " algo=" + std::string(e.algo == 1 ? "two_shot" : "hier") + " observed=[";
+               std::to_string(e.stage) + " algo=" +
+               std::string(e.algo == 1 ? "two_shot" : (e.algo == 3 ? "chunk_ring" : "hier")) + " observed=[";
         for (int j = 0; j < g.gpus; ++j) out += (j == 0 ? "" : ",") + std::to_string(e.observed[j]);
         out += "] elapsed_ms=" + std::to_string(e.elapsed_ns / 1000000ull) + " timeout_ms=" +
                std::to_string(e.timeout_ns / 1000000ull) + "\n";

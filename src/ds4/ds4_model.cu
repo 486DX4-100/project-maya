@@ -4842,18 +4842,20 @@ struct Model::Impl {
                                                 : std::string("off");
                     std::fprintf(stderr,
                                  "ds4: DS4_AR6_P2P: %.1f MB a GPU on CUDA%d..%d, Two-Shot WC up to %d KB on the "
-                                 "wire, Hier 2x3 (1S) above (algo %d), %d slots, timeout %s\n",
+                                 "wire, Hier 2x3 (1S) above (algo %d), %d slots, timeout %s%s\n",
                                  G.ar.ar6->mb, G.ar.ar6->ids[0], G.ar.ar6->ids[5], kAr6TwoShotWire >> 10, ar6_algo(),
-                                 G.ar.ar6->slots, tmo.c_str());
+                                 G.ar.ar6->slots, tmo.c_str(),
+                                 ar6_chunk_enabled() ? ", +DS4_AR6_CHUNK_P2P (6-GPU Ring prefill)" : "");
                 }
             }
+            const bool ar6_chunk_on = ar6_chunk_enabled() && G.ar.ar6 != nullptr;
             // 5 members or more: a chunk's sums by the host (DS4_AR_HOST: the members from which, 0 off; threads
             // DS4_AR_HOST_THREADS, 32) - unless DS4_AR_DMA=0 (chunk_allreduce_on: the kernels' own sums then)
             const char* hm = std::getenv("DS4_AR_HOST");
             const int host_from = hm != nullptr ? std::atoi(hm) : 5;
             const char* ad = std::getenv("DS4_AR_DMA");
-            if (chunk > 0 && (ad == nullptr || std::atoi(ad) != 0) && host_from > 0 && G.arb.nm >= host_from &&
-                G.arb.nm <= 16) {
+            if (!ar6_chunk_on && chunk > 0 && (ad == nullptr || std::atoi(ad) != 0) && host_from > 0 &&
+                G.arb.nm >= host_from && G.arb.nm <= 16) {
                 const char* ht = std::getenv("DS4_AR_HOST_THREADS");
                 std::vector<int> ids;
                 for (int m : G.mem) ids.push_back(devs[(size_t) m].id);
@@ -4862,10 +4864,11 @@ struct Model::Impl {
             }
             // the members' F32 rows and the sums the copy engines' sums go through: not with the host's, which has rows of
             // its own (FP16) - 1.3 GB of pinned RAM at 8 members and chunks of 4096, more at larger chunks
-            if (chunk > 0 && G.arb.nm > 1 && G.hred == nullptr &&
+            if (!ar6_chunk_on && chunk > 0 && G.arb.nm > 1 && G.hred == nullptr &&
                 !gmap(G, G.arb.data, (size_t) G.arb.nm * G.arb.slots * G.arb.stride, err))
                 return false;
-            if (chunk > 0 && G.arb.nm > 2 && G.hred == nullptr && !gmap(G, G.arb.sums, (size_t) G.arb.slots * G.arb.stride, err))
+            if (!ar6_chunk_on && chunk > 0 && G.arb.nm > 2 && G.hred == nullptr &&
+                !gmap(G, G.arb.sums, (size_t) G.arb.slots * G.arb.stride, err))
                 return false;
             if (chunk > 0 && G.arb.nm == 2 && ar2() > 0) {   // DS4_AR2: ar2_kernel's progress words (zeroed)
                 if (!gmap(G, G.arb.pflags, (size_t) G.arb.nm * G.arb.slots * kAr2Blocks * 16, err)) return false;
@@ -6042,7 +6045,30 @@ struct Model::Impl {
             d.prompt += d.scratch - s0;
             d.scratch = s0;
         }
+        attach_ar6_chunk_ring(true);
         return true;
+    }
+    void attach_ar6_chunk_ring(bool log = false) {
+        if (!ar6_chunk_enabled()) return;
+        for (Group& G : groups) {
+            if (G.ar.ar6 == nullptr || (int) G.mem.size() != kAr6MaxGpus) continue;
+            bool ok_ring = true;
+            size_t min_bytes = ~(size_t) 0;
+            std::vector<void*> ptrs(G.mem.size(), nullptr);
+            for (size_t mi = 0; mi < G.mem.size(); ++mi) {
+                const size_t di = (size_t) G.mem[mi];
+                const Chunk* pc = di < chunks.size() ? chunks[di].get() : nullptr;
+                if (pc == nullptr || pc->y == nullptr || pc->C <= 0) { ok_ring = false; break; }
+                ptrs[mi] = pc->y;
+                min_bytes = std::min(min_bytes, (size_t) pc->C * (size_t) g.dim * sizeof(float));
+            }
+            if (ok_ring && min_bytes > 0) {
+                ar6_attach_chunk_bufs(*G.ar.ar6, ptrs, min_bytes);
+                if (log)
+                    std::fprintf(stderr, "ds4: AR6 chunk ring attached (%.1f MB/GPU via Chunk::y, 0 extra VRAM)\n",
+                                 (double) min_bytes / 1048576.0);
+            }
+        }
     }
 
 #if defined(MAYA_USE_HIP)
@@ -8007,6 +8033,7 @@ struct Model::Impl {
                              d.id, need / 1e9);
             }
         }
+        attach_ar6_chunk_ring(true);
         // a picture's room (load_vision: lent on demand): the first device's prompt buffers when their region holds
         // it; else, where that device alone lends its prompt buffers' rows to the experts (Chunk::borrow, one GPU), its
         // tail of expert slots (sized for it below); else - a tensor-parallel member's tail (DS4_TP_BORROW: the slots a
@@ -19296,6 +19323,10 @@ struct Model::Impl {
     }
     void chunk_allreduce_on(Dev& d, Chunk& c, const ArGroup& ab, int mi, float* buf, int n, cudaStream_t s,
                             ArAux& aux) {
+        if (ar6_chunk_enabled() && groups[(size_t) d.grp].ar.ar6 != nullptr) {
+            const Ar6Call r = allreduce_ar6_chunk(buf, n, *groups[(size_t) d.grp].ar.ar6, mi, s);
+            if (r == Ar6Call::kLaunched || r == Ar6Call::kFailed) return;
+        }
         static const bool dma = [] {
             const char* e = std::getenv("DS4_AR_DMA");
             return e == nullptr || std::atoi(e) != 0;
@@ -19328,6 +19359,11 @@ struct Model::Impl {
                      bool kv_only = false) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
+        if (groups[(size_t) L0.grp].ar.ar6 != nullptr && ar6_failed(*groups[(size_t) L0.grp].ar.ar6)) {
+            err = ar6_failure_text(*groups[(size_t) L0.grp].ar.ar6);
+            if (err.empty()) err = "ar6 all-reduce failed; model state invalid, reload required";
+            return false;
+        }
         Chunk& c = *chunks[(size_t) l.dev];
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
@@ -21185,6 +21221,10 @@ struct Model::Impl {
             lent = true;
         }
         lend_prefetch();
+        {
+            static std::atomic<bool> logged{false};
+            attach_ar6_chunk_ring(!logged.exchange(true, std::memory_order_relaxed));
+        }
         return true;
     }
     // the lent slots' experts are read back from their files when the prompt is done (borrow_end): asked for now, the
