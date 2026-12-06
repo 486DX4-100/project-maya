@@ -96,30 +96,36 @@ public:
 
 private:
     void work(uint64_t g) {
+        int local_done = 0;
         for (;;) {
             uint64_t t = ticket_.load(std::memory_order_acquire);
-            if ((t >> 32) != g) return;
+            if ((t >> 32) != g) break;
             const int n = total_.load(std::memory_order_acquire);
-            if ((int) (t & 0xffffffffu) >= n) return;
+            if ((int) (t & 0xffffffffu) >= n) break;
             if (!ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel)) continue;
             (*fn_)((int) (t & 0xffffffffu));
-            done_.fetch_add(1, std::memory_order_acq_rel);
+            ++local_done;
         }
+        if (local_done > 0) done_.fetch_add(local_done, std::memory_order_release);
     }
     void loop() {
         uint64_t seen = 0;   // (gen_ at construction: a batch start()ed before this thread first ran is still new)
         for (;;) {
-            const auto t0 = std::chrono::steady_clock::now();
-            uint64_t g;
-            for (;;) {
-                g = gen_.load(std::memory_order_acquire);
-                if (g != seen || quit_.load(std::memory_order_relaxed)) break;
-                cpu_relax();
-                if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us_)) {
-                    std::unique_lock<std::mutex> lk(mu_);
-                    sleeping_.fetch_add(1);
-                    cv_.wait(lk, [&] { return gen_.load() != seen || quit_.load(); });
-                    sleeping_.fetch_sub(1);
+            uint64_t g = gen_.load(std::memory_order_acquire);
+            if (g == seen && !quit_.load(std::memory_order_relaxed)) {
+                const auto t0 = std::chrono::steady_clock::now();
+                unsigned spins = 0;
+                for (;;) {
+                    g = gen_.load(std::memory_order_acquire);
+                    if (g != seen || quit_.load(std::memory_order_relaxed)) break;
+                    cpu_relax();
+                    if ((++spins & 63u) == 0u &&
+                        std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us_)) {
+                        std::unique_lock<std::mutex> lk(mu_);
+                        sleeping_.fetch_add(1);
+                        cv_.wait(lk, [&] { return gen_.load() != seen || quit_.load(); });
+                        sleeping_.fetch_sub(1);
+                    }
                 }
             }
             if (quit_.load()) return;

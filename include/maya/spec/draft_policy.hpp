@@ -80,6 +80,13 @@ public:
     /// size that pays best. q[i]: window i's chain.
     void plan(const double* const* q, const int* len, const int* cap, int n, int max_rows, int fixed_rows,
               double fixed_tokens, int* rows) const;
+    /// The cost-aware window's cost of a size: the measured round time, scaled if this band has not measured it, and
+    /// never above a larger size measured lately - nor above the line between the fresh sizes on either side of it, so
+    /// that a cold figure does not keep its size out while its neighbours (both fresh) say it is cheaper than that.
+    double row_ms(int rows) const;
+    /// Whether a size should be measured again (fewer than kProbes rounds, not for kStale, or a cold figure that its
+    /// smaller, well measured neighbours contradict): a round may then verify that size instead of the plan's.
+    bool wants_probe(int rows) const;
     /// After a round or step of the cost-aware window: its rows in all and its time (the drafting included).
     void observe_cost(int rows, double ms);
     /// After a block drafter's window: its drafts' confidences, how many were verified, how many held.
@@ -90,10 +97,10 @@ public:
 private:
     static int bucket(int match);
     double mtp_tokens(int t) const;
-    double row_ms(int rows) const;     // the cost-aware window's cost of a size (never above a larger fresh one's)
     double sample_cap(int rows) const; // a round time counts as this at most (twice what the size is known to cost)
     bool stale(int rows) const;        // measured, but not for kStale rounds
-    bool unsure(int rows) const;       // fewer than kProbes rounds, or stale
+    bool unsure(int rows) const;       // fewer than kProbes rounds, stale, or cold (see cold())
+    bool cold(int rows) const;         // a cold-start figure, unconfirmed, that smaller fresh sizes contradict
 
     static constexpr int kOddsPos = 8, kOddsBins = 10;   // accept_rate's table: draft position x confidence tenth
 

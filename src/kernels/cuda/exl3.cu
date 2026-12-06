@@ -1131,7 +1131,6 @@ __device__ __forceinline__ float combine(const float* plan_w, const float* p, in
     if (cpu_part != nullptr) m = __fadd_rn(m, *cpu_part);
     return __fadd_rn(m, sh);
 }
-#if defined(MAYA_USE_HIP)
 // an input split's sums for one output in split order (p: split 0's, the next split's `stride` floats on), the loads
 // 8 at a time ahead of their adds
 __device__ __forceinline__ float split_sum(const float* p, int S, size_t stride) {
@@ -1152,7 +1151,6 @@ template <class Row>
 __device__ __forceinline__ void split_store(const float* out, int nc, Row row) {
     for (int i = threadIdx.x; i < nc * kCols; i += kThreads) row(i / kCols)[i % kCols] = out[i];
 }
-#endif
 
 // grid (n_ff / 128, k, 2): expert blockIdx.y's gate (z 0, into h) or up (z 1, into u) for 128 h values; the pair's
 // second block to finish turns them into the clamped swiglu, in h
@@ -1273,6 +1271,9 @@ struct KWin {
 #if defined(MAYA_USE_HIP)
     float* xp;           // (KMoe's)
     int gS, gkr, dS, dkr;
+#else
+    float* xp;           // DS4_EXL3_WIN_GS > 1: win_gu split-K partial sums
+    int gS, gkr;
 #endif
 };
 
@@ -1322,6 +1323,56 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const KWin a) {
         }
     }
 }
+
+#if !defined(MAYA_USE_HIP)
+// DS4_EXL3_WIN_GS > 1: input-split gate/up for small n_ff (e.g. TP=6 n_ff=384 -> 3 X-blocks), reducing tail wave on SM86
+template <int K2, int cb, int Tok = kTok>
+__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_split_kernel(const KWin a) {
+    __shared__ __align__(16) BlockSmem<K2, Tok> sm;
+    const int grp = blockIdx.y, g = blockIdx.x, r = (int) blockIdx.z / a.gS, sp = (int) blockIdx.z % a.gS;
+    if (grp >= *a.n_groups) return;
+    const int k0 = sp * a.gkr, k1 = min(a.n_embd, k0 + a.gkr);
+    if (k0 >= k1) return;
+    const uint8_t* blob = blob_at(a.grp_ptr[grp]);
+    const int warp = threadIdx.x >> 5;
+    const int m0 = a.grp_start[grp], m1 = a.grp_start[grp + 1];
+    for (int mm = m0; mm < m1; mm += Tok) {
+        const int nc = min(Tok, m1 - mm);
+        Xin x;
+        if (warp < nc) x.f = a.x + (size_t) (a.grp_ent[mm + warp] >> 3) * a.x_stride;
+        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, k0, k1,
+                                                           x, (const uint16_t*) (blob + a.suh[r]), nc, sm);
+        split_store(sm.out, nc, [&](int c) {
+            return a.xp + (((size_t) a.grp_ent[mm + c] * 2 + r) * a.gS + sp) * a.n_ff + g * kCols;
+        });
+        __syncthreads();
+    }
+}
+
+// Fused reduction + block_out (Hadamard + svh) + clamped SwiGLU directly into a.h (skips writing a.u)
+__global__ void __launch_bounds__(kCols) win_gu_red_swiglu_kernel(const KWin a) {
+    __shared__ float red[2][kCols];
+    const int grp = blockIdx.y, g = blockIdx.x, warp = threadIdx.x >> 5;
+    if (grp >= *a.n_groups) return;
+    const uint8_t* blob = blob_at(a.grp_ptr[grp]);
+    for (int m = a.grp_start[grp]; m < a.grp_start[grp + 1]; ++m) {
+        const size_t e = (size_t) a.grp_ent[m];
+        for (int r = 0; r < 2; ++r)
+            red[r][threadIdx.x] = split_sum(a.xp + (e * 2 + r) * a.gS * a.n_ff + g * kCols + threadIdx.x, a.gS, a.n_ff);
+        __syncthreads();
+        if (warp < 2) {
+            float v[4];
+            block_out_r(red[warp], (const uint16_t*) (blob + a.svh[warp]) + g * kCols, v);
+            const int lane = threadIdx.x & 31;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) red[warp][lane * 4 + i] = v[i];
+        }
+        __syncthreads();
+        a.h[e * a.n_ff + g * kCols + threadIdx.x] = swiglu(red[0][threadIdx.x], red[1][threadIdx.x], a.limit);
+        __syncthreads();
+    }
+}
+#endif
 
 // grid (n_embd / 128, groups at most): group blockIdx.y's down rows for 128 outputs of each entry into its part rows
 template <int K2, int cb, int Tok = kTok>
@@ -3514,6 +3565,16 @@ template <int K2, int cb, class F> void win_tok(int T, F&& f) {
 }
 template <int K2, int cb> struct RunWin {
     static void run(const KWin& a, int groups, cudaStream_t s) {
+#if !defined(MAYA_USE_HIP)
+        if (a.gS > 1) {
+            win_tok<K2, cb>(a.T, [&](auto tk) {
+                win_gu_split_kernel<K2, cb, decltype(tk)::value>
+                    <<<dim3((unsigned) (a.n_ff / kCols), (unsigned) groups, 2u * (unsigned) a.gS), kThreads, 0, s>>>(a);
+            });
+            win_gu_red_swiglu_kernel<<<dim3((unsigned) (a.n_ff / kCols), (unsigned) groups), kCols, 0, s>>>(a);
+            return;
+        }
+#endif
         win_tok<K2, cb>(a.T, [&](auto tk) {
 #if defined(EXL3_SEP_DEV)
             const dim3 grid((unsigned) (a.n_ff / kCols), (unsigned) groups, 2u * EXL3_XS(a.gS));
@@ -3594,10 +3655,21 @@ int xsplit_want() {
     }();
     return env > 1 && sep_sums() ? env : 1;
 }
+#else
+constexpr size_t kWinXpFloats = (size_t) 384 << 10; // 1.5 MB: covers 16 tok x 8 x 2 x 2 splits x 768 n_ff
+int win_gs_want() {
+    static const int env = [] {
+        const char* v = std::getenv("DS4_EXL3_WIN_GS");
+        return v != nullptr ? std::max(1, std::min(8, std::atoi(v))) : 1;
+    }();
+    return env;
+}
 #endif
 struct Scratch {
 #if defined(MAYA_USE_HIP)
     float* xp = nullptr;   // (xsplit_want() > 1 only)
+#else
+    float* xp = nullptr;   // (win_gs_want() > 1 only)
 #endif
     float* part = nullptr;
     unsigned* cnt = nullptr;
@@ -3633,6 +3705,8 @@ Scratch* scratch(cudaStream_t s) {
         cudaMalloc(&sc.u, kUFloats * sizeof(float)) != cudaSuccess ||
 #if defined(MAYA_USE_HIP)
         (xsplit_want() > 1 && cudaMalloc(&sc.xp, kXPFloats * sizeof(float)) != cudaSuccess) ||
+#else
+        (win_gs_want() > 1 && cudaMalloc(&sc.xp, kWinXpFloats * sizeof(float)) != cudaSuccess) ||
 #endif
         cudaMemsetAsync(sc.cnt, 0, kCounters * sizeof(unsigned), s) != cudaSuccess) {
         std::fprintf(stderr, "exl3: scratch did not allocate\n");
@@ -4144,6 +4218,21 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
     w.limit = a.limit;
 #if defined(MAYA_USE_HIP)
     if (!xsplit_set(a.T * 8, a.n_embd, a.n_ff, sc->xp, w.xp, w.gS, w.gkr, w.dS, w.dkr)) return false;
+#else
+    w.xp = sc->xp;
+    w.gS = 1;
+    w.gkr = a.n_embd;
+    if (a.mix.n == 0 && sc->xp != nullptr) {
+        const int want = win_gs_want();
+        if (want > 1 && a.n_embd >= want * kCols) {
+            const int gkr = ((a.n_embd + want - 1) / want + kCols - 1) / kCols * kCols;
+            const int gS = (a.n_embd + gkr - 1) / gkr;
+            if (gS > 1 && (size_t) a.T * 8 * 2 * gS * a.n_ff <= kWinXpFloats) {
+                w.gS = gS;
+                w.gkr = gkr;
+            }
+        }
+    }
 #endif
     if (a.do_experts) {
         if (a.mix.n > 0) {

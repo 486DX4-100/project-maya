@@ -31,6 +31,14 @@ constexpr double kOutlierW = 0.25;    // and then as this much of a round
 constexpr double kStale = 256.0;      // rounds without a measurement after which a size's cost is taken again
 constexpr double kTryOdds = 0.5;      // a size not known well enough is tried while its drafts all hold this often
 constexpr double kOddsDecay = 0.995;  // the block drafts' acceptance table: older drafts fade (per cell)
+// A cold-start figure: the first rounds of a size are its coldest (a prompt's experts on the CPU, a cold ring), and a
+// size whose unconfirmed figure is far above what its smaller, well measured neighbours are worth can be kept out for
+// kStale rounds - so such a figure is not taken as the size's cost once the neighbours' own rows have since been
+// measured again (see cold()).  The ratio is the shape's: rows r cost cost(u) x kShape[r] / kShape[u] if the curve
+// holds; 1.45 x that is a figure the curve does not explain.
+constexpr double kColdDear = 1.45;   // c(r) above this x a smaller fresh size's, scaled by the shape: a cold figure
+constexpr int kColdN = 10;           // rounds the smaller size needs before it can contradict a bigger one
+constexpr double kRecost = 48.0;     // rounds between a cold figure and its re-measurement (no probe every round)
 
 double unit(double c) { return c > 0.0 ? std::min(c, 1.0) : 0.0; }   // (NaN: 0)
 
@@ -172,15 +180,60 @@ bool DraftPolicy::stale(int rows) const {
     return cost_n_[(size_t) band_][rows] > 0 && rounds_ - last_[(size_t) band_][rows] > kStale;
 }
 
-bool DraftPolicy::unsure(int rows) const { return cost_n_[(size_t) band_][rows] < kProbes || stale(rows); }
+// A size's figure from its first, coldest rounds (never confirmed since: at most kProbes rounds), far above what a
+// smaller size that has been measured many times and more recently is worth at rows scaled by the shape.  Taken as
+// the size's cost for kStale rounds it would freeze the size exactly when the machine warmed up (the log's B=5/6: 3
+// cold rounds of 40-56 ms, then 30 ms on a later prompt, 256 rounds later) - so it is measured again instead.  The
+// cooldown (kRecost rounds) keeps a size that really is dear from being probed every round: its next figure replaces
+// this one on the same terms as a stale size's, and that figure - measured again, cn > kProbes - is the size's.
+bool DraftPolicy::cold(int rows) const {
+    const auto& c = cost_[(size_t) band_];
+    const auto& cn = cost_n_[(size_t) band_];
+    const auto& l = last_[(size_t) band_];
+    if (cn[rows] <= 0 || cn[rows] >= kColdN) return false;               // (measured often enough: it is its cost)
+    if (rounds_ - l[rows] < kRecost) return false;                       // (only just measured: leave it alone)
+    for (int u = rows - 1; u >= 1; --u)
+        if (cn[u] >= kColdN && l[u] > l[rows] && !stale(u))
+            return c[rows] > kColdDear * c[u] * kShape[rows] / kShape[u];
+    return false;   // (no smaller size known well enough, and measured since, to contradict it)
+}
+
+bool DraftPolicy::unsure(int rows) const {
+    return cost_n_[(size_t) band_][rows] < kProbes || stale(rows) || cold(rows);
+}
+
+bool DraftPolicy::wants_probe(int rows) const { return unsure(std::clamp(rows, 1, kMaxT)); }
 
 double DraftPolicy::row_ms(int rows) const {
     rows = std::clamp(rows, 1, kMaxT);
     double c = cost_ms(rows);
+    const auto& cost = cost_[(size_t) band_];
+    const auto& cn = cost_n_[(size_t) band_];
     // (fewer rows never cost more than a larger size measured lately: an old or unlucky estimate of a small window
     //  does not keep it out)
+    int min_hi = 0;
     for (int u = rows + 1; u <= kMaxT; ++u)
-        if (cost_n_[(size_t) band_][u] > 0 && !stale(u)) c = std::min(c, cost_[(size_t) band_][u]);
+        if (cn[u] > 0 && !stale(u)) {
+            if (min_hi == 0 || cost[u] < cost[min_hi]) min_hi = u;
+            c = std::min(c, cost[u]);
+        }
+    // a size between two fresh ones is at most what the line between them says: a cold figure between two warm
+    // neighbours (the log's 35.1 ms at 3 rows between 22.5 at 2 and 29.1 at 4) prices its size out although the
+    // measured neighbours have it cheaper - and a larger size measured lately is not the figure to cut it to, since
+    // it is the size above the row and so includes it
+    int lo = 0, hi = 0;
+    for (int l = rows - 1; l >= 1 && lo == 0; --l)
+        if (cn[l] > 0 && !stale(l)) lo = l;
+    for (int u = rows + 1; u <= kMaxT && hi == 0; ++u)
+        if (cn[u] > 0 && !stale(u)) hi = u;
+    if (lo > 0 && hi > 0 && cost[lo] < cost[hi])
+        c = std::min(c, cost[lo] + (cost[hi] - cost[lo]) * (double) (rows - lo) / (double) (hi - lo));
+    // a smaller size inverted against a cheaper fresh larger size (e.g. cold warmup on B=1..3 vs warm B=4) with no
+    // cheaper fresh neighbour below it: capping flat at cost[min_hi] starves it for kStale rounds, so scale down by
+    // the prior shape until re-measured
+    if (min_hi > 0 && (lo == 0 || cost[lo] >= cost[min_hi]) &&
+        (cn[rows] == 0 || cost[rows] > cost[min_hi] * 1.01))
+        c = std::min(c, cost[min_hi] * kShape[rows] / kShape[min_hi]);
     return c;
 }
 
@@ -256,9 +309,28 @@ void DraftPolicy::observe_cost(int rows, double ms) {
     // a stall, a cold read: twice what the size is known to cost at most, as a quarter of a round
     const double cap = sample_cap(rows), w = ms > cap ? kOutlierW : 1.0;
     ms = std::min(ms, cap);
+    bool inv_cold = false;
+    if (cn > 0) {
+        const auto& cost_b = cost_[(size_t) band_];
+        const auto& cn_b = cost_n_[(size_t) band_];
+        const auto& last_b = last_[(size_t) band_];
+        for (int u = rows + 1; u <= kMaxT; ++u)
+            if (cn_b[u] >= kColdN && last_b[u] > last_b[rows] && !stale(u) && c > cost_b[u] * 1.01) {
+                inv_cold = true;
+                break;
+            }
+    }
     if (stale(rows)) {   // measured again after a long stretch: this round, not the old figure
         c = ms;
         cn = kProbes;
+    } else if (cold(rows) || inv_cold) {   // a cold-start figure contradicted by fresher sizes: this round replaces it
+        const double was = c;
+        const bool was_cold = cold(rows);
+        c = ms;
+        cn = kProbes;
+        // (a figure that stays as dear is the size's after all: cn = kColdN takes it out of cold() - it is tried
+        //  again only when stale, not every kRecost rounds; a real improvement is the size's new cost)
+        if (was_cold && !(ms < 0.9 * was)) cn = kColdN;
     } else {
         const double a = w * std::max(kCostAlpha, 1.0 / (cn + w));   // (a running mean over the first rounds)
         c = cn > 0 ? (1.0 - a) * c + a * ms : ms;

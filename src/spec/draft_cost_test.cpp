@@ -11,6 +11,10 @@
 //      step is never worse than each request's share cut by the product of the confidences;
 //   7. the acceptance table: drafts that hold less often than their confidence says pull it down, by position;
 //   8. the lookup's choices are those of the policy before the cost-aware window, bit for bit (random rounds).
+//   9. a cold size between two warm ones (the log's dc_010: B=2 22.5 ms and B=4 29.1 ms warm, B=3 35.1 ms from four
+//      cold rounds) is priced by the line between them, and its window is taken again;
+//  10. a size seen only in a cold stretch (the log's B=5/6: three rounds of 65 ms, then a warm B=4 at 28 ms) is
+//      measured again once the smaller sizes have been measured warm since - not frozen for kStale rounds.
 #include "maya/spec/draft_policy.hpp"
 
 #include <algorithm>
@@ -334,6 +338,57 @@ int main() {
         std::snprintf(what, sizeof what, "the lookup's %lld picks, costs and rates as before the change (%lld differ)",
                       picks, diffs);
         check(diffs == 0, what);
+    }
+    {   // 9. a cold size between two warm ones (the log's dc_010)
+        DraftPolicy p(16);
+        teach(p, 1, 2, 50, [](int r) { return 20.0 + 2.5 * (r - 1); });   // 20.0, 22.5 ms (warm)
+        teach(p, 4, 4, 50, [](int r) { return 20.0 + 3.0 * (r - 1); });    // 29.0 ms (warm)
+        for (int i = 0; i < 4; ++i) p.observe_cost(3, 35.1);               // (its own four rounds, all cold)
+        check(std::fabs(p.row_ms(3) - 25.75) < 0.05,
+              "a cold size between two warm ones: the line between them prices it (25.75, not its 35.1)");
+        check(p.row_ms(3) < p.row_ms(4), "... cheaper than the size above it, though its own figure is dearer");
+        check(!p.wants_probe(3), "... and it is no probe: its rounds are its own");
+        double q[4];
+        const float cq[4] = {0.95f, 0.35f, 0.10f, 0.03f};
+        p.chain(cq, 4, q);
+        check(p.window(q, 4, 16) == 3, "... and the window takes it where its drafts pay (priced at 29.1, B=4 wins)");
+    }
+    {   // 10. a size seen only in a cold stretch (the log's B=5/6)
+        const auto warm = [](int r) { return 20.0 + 8.0 * (r - 1) / 3.0; };   // 20.0 .. 28.0 ms
+        DraftPolicy p(16);
+        teach(p, 1, 4, 50, warm);
+        for (int i = 0; i < 3; ++i) p.observe_cost(5, 65.0);   // (3 cold rounds from a prompt's cold experts)
+        for (int i = 0; i < 3; ++i) p.observe_cost(6, 72.0);
+        check(!p.wants_probe(5) && !p.wants_probe(6), "a size with kProbes cold rounds is its cost, not a probe");
+        teach(p, 4, 4, 60, warm);   // (60 warm rounds of B=4: the machine has warmed up)
+        check(p.wants_probe(5), "once a smaller size is measured warm since, the cold figure is a probe again");
+        check(p.wants_probe(6), "... and the size above it too");
+        check(p.window(q90, 5, 16) == 5, "... so the window may take B=5 where its drafts pay");
+        p.observe_cost(5, 33.0);   // (the warm round)
+        check(std::fabs(p.cost_ms(5) - 33.0) < 1e-9, "its warm round replaces the cold figure");
+        check(!p.wants_probe(5), "... and it is the size's cost from then on");
+        check(p.window(q90, 5, 16) >= 5, "... which pays (B=5, and B=6's own cold figure beside it as a probe)");
+        DraftPolicy d(16);
+        teach(d, 1, 4, 50, warm);
+        for (int i = 0; i < 3; ++i) d.observe_cost(5, 65.0);
+        teach(d, 4, 4, 60, warm);
+        check(d.wants_probe(5), "the same, a size that really is dear: a probe it is...");
+        d.observe_cost(5, 65.0);   // (measured again, still dear)
+        check(!d.wants_probe(5), "... but a figure confirmed dear is not probed every kRecost rounds");
+    }
+    {   // 11. inverted smaller cold size (e.g. cold B=1:26.8(1), B=2:27.6(6), then warm B=3:26.7(85))
+        DraftPolicy p(16);
+        p.observe_cost(1, 26.8);
+        for (int i = 0; i < 6; ++i) p.observe_cost(2, 27.6);
+        for (int i = 0; i < 85; ++i) p.observe_cost(3, 26.7);
+        check(p.row_ms(2) < p.row_ms(3) - 1.0,
+              "an inverted cold smaller size is priced below the cheaper warm size above it");
+        double q[4];
+        const float cq[4] = {0.95f, 0.15f, 0.05f, 0.01f};
+        p.chain(cq, 4, q);
+        check(p.window(q, 4, 16) == 2, "... so the planner picks B=2 instead of starving it behind B=3");
+        p.observe_cost(2, 21.7);
+        check(std::fabs(p.cost_ms(2) - 21.7) < 1e-9, "... and one warm round replaces its stale cold figure");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

@@ -16499,6 +16499,7 @@ struct Model::Impl {
         maya::platform::IdleGate& gate = maya::platform::idle_gate();
         uint64_t gate_seen = 0;
         bool deep = false;
+        unsigned svc_spins = 0;
         std::vector<Ent> ents, hents;
         std::vector<std::pair<int, int>> hpicks;   // (expert, t * kPicks + i), the helper's
         while (!quit.load(std::memory_order_relaxed)) {
@@ -16512,6 +16513,10 @@ struct Model::Impl {
                 if ((int) (cur - next) > 0 && (cur - next) % (unsigned) kRing == 0u) next = cur;
             }
             if (*(volatile unsigned*) &r.seq != next) {
+                if (!deep && (++svc_spins & 63u) != 0u) {
+                    cpu_relax();
+                    continue;
+                }
                 const auto quiet = std::chrono::steady_clock::now() - last;
                 if (kIdleMs > 0 && quiet > std::chrono::milliseconds(kIdleMs)) {
                     if (kDeepS > 0 && quiet > std::chrono::seconds(kDeepS)) {
@@ -16534,6 +16539,7 @@ struct Model::Impl {
                 continue;
             }
             deep = false;
+            svc_spins = 0;
             std::atomic_thread_fence(std::memory_order_acquire);
             const int li = layer_of[next % kRing].load(std::memory_order_acquire);
             Resp& rp = resps[next % kRing];
