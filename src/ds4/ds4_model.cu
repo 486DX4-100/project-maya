@@ -4140,8 +4140,8 @@ struct Model::Impl {
                 return false;
             }
 #endif
-            if (route_fuse && ahead_mode != 1) {   // (no other lookahead mode changes under it)
-                err = std::string("DS4_ROUTE_FUSE=") + v + " takes one layer of lookahead (DS4_AHEAD 1), not " +
+            if (route_fuse && ahead_mode != 0 && ahead_mode != 1) {   // (0: no lookahead, 1: one layer of lookahead)
+                err = std::string("DS4_ROUTE_FUSE=") + v + " takes DS4_AHEAD 0 or 1, not " +
                       std::to_string(ahead_mode);
                 return false;
             }
@@ -23656,11 +23656,15 @@ struct Model::Impl {
             const bool rf_t = T == 1 || (route_fuse_win && T <= kWin);
             const Layer* nx1 = route_fuse && rf_t && !l.mtp && lead && ahead_mode == 1 ? ahead_layer(L0, 1) : nullptr;
             const int m1 = nx1 != nullptr ? std::max(1, std::min(kAhead1, nx1->k_exp + ahead_extra)) : 0;
+            // (DS4_AHEAD=0 + DS4_ROUTE_FUSE: single-router fused path with DS4_X_EARLY, DS4_ROUTE_WARP, DS4_PUB_FOLD)
+            const bool rf_no_ahead = route_fuse && rf_t && !l.mtp && ahead_mode == 0 && l.gate_w != nullptr &&
+                                     l.n_exp >= 1 && l.n_exp <= 1024 && l.k_exp >= 1 && l.k_exp <= kPicks && D >= 4 &&
+                                     D % 4 == 0 && D <= kMaxDim && (lead || !host_free(l));
             // (MAYA_MIXED_HELPER's lead: the request into this GPU's mirror, then copied out by DMA - a GPU's own
             //  stores into host memory crawl over a USB4 link)
             Req* const preq = rh_mir() && lead ? rh_dreq : reqs + slot;
             RoutePair rp;
-            if (nx1 != nullptr) {
+            if (nx1 != nullptr || rf_no_ahead) {
                 rp.logits = d.glog;
                 rp.bias = l.gate_bias;
                 rp.n = l.n_exp;
@@ -23672,17 +23676,17 @@ struct Model::Impl {
                 rp.idx = d.ridx;
                 rp.w = d.rw;
                 rp.plan_ptr = d.plan_ptr;
-                rp.req = preq;
+                rp.req = lead ? preq : nullptr;
                 rp.vl = wp.vl;
                 rp.bias_vl = rp.vl != 0 ? l.gate_bias_vl : nullptr;
                 rp.seq = sq;
                 rp.na0 = m1;
-                rp.a_logits = d.glog_a;
-                rp.a_bias = nx1->gate_bias;
-                rp.a_n = nx1->n_exp;
+                rp.a_logits = nx1 != nullptr ? d.glog_a : nullptr;
+                rp.a_bias = nx1 != nullptr ? nx1->gate_bias : nullptr;
+                rp.a_n = nx1 != nullptr ? nx1->n_exp : 0;
                 rp.m = m1;
                 rp.T = T;
-                rp.pub_cnt = d.pub_cnt;   // (route_pair uses it only with DS4_PUB_FOLD=1)
+                rp.pub_cnt = lead ? d.pub_cnt : nullptr;   // (route_pair uses it only with DS4_PUB_FOLD=1)
             }
             if (route_fusable(l, nx1, m1, D)) {   // (a GEMV not gone in reaches no routing; a routing, no publish)
                 // (DS4_X_EARLY: x into the request by the GEMV launch's extra blocks; not MAYA_MIXED_HELPER's lead)
@@ -23693,6 +23697,16 @@ struct Model::Impl {
                 rp.x_sent = xc ? 1 : 0;
                 if (!gv || !route_pair(rp, s)) {
                     err = "the fused router stage: a launch did not go in";
+                    return false;
+                }
+            } else if (rf_no_ahead) {
+                const bool xe = lead && x_early && !rh_lead && wp.nrow == 0;
+                bool xc = false;
+                const bool gv = gemv_f32_pair(l.gate_w, l.n_exp, d.glog, GateW{}, 0, nullptr, d.x, D, s, T, 1024,
+                                              xe ? &preq->x[0][0] : nullptr, xe ? (size_t) kMaxDim : 0, &xc);
+                rp.x_sent = xc ? 1 : 0;
+                if (!gv || !route_pair(rp, s)) {
+                    err = "the fused router stage (DS4_AHEAD=0): a launch did not go in";
                     return false;
                 }
             } else {

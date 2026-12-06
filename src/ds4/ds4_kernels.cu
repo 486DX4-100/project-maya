@@ -3359,7 +3359,7 @@ __device__ __forceinline__ void route_pair_arrive(const RoutePair& a) {
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x != 0) return;
-    const unsigned total = 2u * gridDim.y;
+    const unsigned total = gridDim.x * gridDim.y;
     if (atomicAdd(a.pub_cnt, 1u) != total - 1u) return;
     __threadfence_system();
     a.req->na[0] = a.na0;
@@ -4347,8 +4347,10 @@ void route_ahead(const float* logits, const float* bias, int n, int m, int T, Re
         pdl_launch(route_ahead_kernel, T, 512, 0, s, logits, bias, n, m, req, off);
 }
 bool route_pair(const RoutePair& a, cudaStream_t s) {
-    if (a.req == nullptr || a.n < 1 || a.n > 1024 || a.k < 1 || a.k > kPicks || a.a_n < 1 || a.a_n > 1024 || a.m < 1 ||
-        a.off < 0 || a.off + a.m > kAhead || a.dim < 1 || a.dim > kMaxDim || a.T < 1 || a.T > kWin)
+    const bool has_ahead = a.m > 0;
+    if ((has_ahead && (a.req == nullptr || a.a_n < 1 || a.a_n > 1024 || a.off < 0 || a.off + a.m > kAhead)) ||
+        a.n < 1 || a.n > 1024 || a.k < 1 || a.k > kPicks || a.m < 0 || a.dim < 1 || a.dim > kMaxDim || a.T < 1 ||
+        a.T > kWin)
         return false;
     RoutePair b = a;
     const ResidentSkip rs = resident_skip();
@@ -4362,10 +4364,10 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
         const char* e = std::getenv("DS4_PUB_FOLD");
         return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
     }();
-    if (!pub_env) b.pub_cnt = nullptr;
-    route_pair_kernel<<<dim3(2, (unsigned) b.T), 512, 0, s>>>(b);
+    if (!pub_env || b.req == nullptr) b.pub_cnt = nullptr;
+    route_pair_kernel<<<dim3(has_ahead ? 2u : 1u, (unsigned) b.T), 512, 0, s>>>(b);
     if (cudaGetLastError() != cudaSuccess) return false;   // (a routing that did not go in is never published)
-    if (b.pub_cnt != nullptr) return true;   // (DS4_PUB_FOLD: published by the launch's last block)
+    if (b.req == nullptr || b.pub_cnt != nullptr) return true;   // (non-lead, or DS4_PUB_FOLD: published by last block)
     publish_kernel<<<1, 1, 0, s>>>(a.req, a.T, a.seq, a.na0, a.na1, nullptr, nullptr, nullptr);
     return cudaGetLastError() == cudaSuccess;
 }
@@ -4661,9 +4663,9 @@ static bool gemv_f32_pair_t(const TW* W0, int n0, float* y0, const TW* W1, int n
                             cudaStream_t s, int T, int ldy, float* xdst = nullptr, size_t xpitch = 0,
                             bool* x_copied = nullptr) {
     if (x_copied != nullptr) *x_copied = false;
-    if (n0 < 1 || n1 < 1 || k < 4 || k % 4 != 0 || T < 1 || T > kWin || (T > 1 && ldy < std::max(n0, n1)))
+    if (n0 < 1 || n1 < 0 || k < 4 || k % 4 != 0 || T < 1 || T > kWin || (T > 1 && ldy < std::max(n0, n1)))
         return false;
-    const int b0 = (int) cdiv(n0, kThreads / 32), b1 = (int) cdiv(n1, kThreads / 32);
+    const int b0 = (int) cdiv(n0, kThreads / 32), b1 = n1 > 0 ? (int) cdiv(n1, kThreads / 32) : 0;
     // (DS4_X_EARLY: x's rows into xdst by extra blocks; 16-byte rows only)
     const bool xc = xdst != nullptr && ((uintptr_t) xdst & 15u) == 0 && xpitch % 4 == 0 && ((uintptr_t) x & 15u) == 0 &&
                     (T == 1 || router_rows_env() == 0 || router_rows_env() == 2);
@@ -4708,6 +4710,12 @@ void gemv_f32(GateW W, const float* x, int n, int k, int T, float* y, int ldy, c
 bool gemv_f32_pair(GateW W0, int n0, float* y0, GateW W1, int n1, float* y1, const float* x, int k, cudaStream_t s,
                    int T, int ldy, float* xdst, size_t xpitch, bool* x_copied) {
     if (x_copied != nullptr) *x_copied = false;
+    if (n1 == 0)
+        return W0.h != nullptr
+                   ? gemv_f32_pair_t(W0.h, n0, y0, (const uint16_t*) nullptr, 0, nullptr, x, k, s, T, ldy, xdst,
+                                     xpitch, x_copied)
+                   : gemv_f32_pair_t(W0.f, n0, y0, (const float*) nullptr, 0, nullptr, x, k, s, T, ldy, xdst, xpitch,
+                                     x_copied);
     if ((W0.h != nullptr) == (W1.h != nullptr))
         return W0.h != nullptr ? gemv_f32_pair_t(W0.h, n0, y0, W1.h, n1, y1, x, k, s, T, ldy, xdst, xpitch, x_copied)
                                : gemv_f32_pair_t(W0.f, n0, y0, W1.f, n1, y1, x, k, s, T, ldy, xdst, xpitch, x_copied);
