@@ -216,8 +216,9 @@ __device__ __forceinline__ bool hier_step(const Ar6Table& t, float* __restrict__
     __syncthreads();
     if (*aborted) return false;
     uint4* __restrict__ my_mid = t.mid[r] + (size_t) slot * slice;
+    const int inter[2] = {((pair + 1) % 3) * 2 + lane, ((pair + 2) % 3) * 2 + lane};
     {
-        const uint4* pair_in = t.inbox[r] + (size_t) (slot * G + pair_peer) * slice;
+        const uint4* __restrict__ pair_in = t.inbox[r] + (size_t) (slot * G + pair_peer) * slice;
         for (int i = tid; i < my_len; i += blockDim.x) {
             float acc[8];
             const uint4 u = ld_cg_u4(pair_in + i);
@@ -227,9 +228,6 @@ __device__ __forceinline__ bool hier_step(const Ar6Table& t, float* __restrict__
         }
     }
     __syncthreads();
-
-    // stage 2: one shot between the three pairs that share a lane
-    const int inter[2] = {((pair + 1) % 3) * 2 + lane, ((pair + 2) % 3) * 2 + lane};
     for (int k = 0; k < 2; ++k) {
         uint4* __restrict__ peer_in = t.inbox[inter[k]] + (size_t) (slot * G + r) * slice;
         for (int i = tid; i < my_len; i += blockDim.x) peer_in[i] = my_mid[i];
@@ -240,29 +238,21 @@ __device__ __forceinline__ bool hier_step(const Ar6Table& t, float* __restrict__
     if (tid < 2) (void) ar6_wait(t.f2[r] + slot * G + inter[tid], seq, t, 2, 2, inter[tid], start_ns, aborted);
     __syncthreads();
     if (*aborted) return false;
-    uint4* __restrict__ my_dst_half = t.dst[r] + (size_t) slot * slice + my_beg;
     {
-        // the three pairs' sums in pair order 0,1,2 whichever pair this member is in: every member then has the same
-        // bits (the bench took its own pair first, which need not agree across members on non-dyadic data)
+        // Fused Stage 2b + Stage 3a: sum three pairs in canonical order 0,1,2 -> unpack to own x AND write to peer_dst
         const uint4* mid_of[3];
         for (int j = 0; j < 3; ++j)
             mid_of[j] = j == pair ? my_mid : t.inbox[r] + (size_t) (slot * G + j * 2 + lane) * slice;
+        uint4* __restrict__ peer_dst = t.dst[pair_peer] + (size_t) slot * slice + my_beg;
         for (int i = tid; i < my_len; i += blockDim.x) {
             float acc[8];
-            set8(ld_cg_u4(mid_of[0] + i), acc);
-            add8(ld_cg_u4(mid_of[1] + i), acc);
-            add8(ld_cg_u4(mid_of[2] + i), acc);
+            set8(pair == 0 ? mid_of[0][i] : ld_cg_u4(mid_of[0] + i), acc);
+            add8(pair == 1 ? mid_of[1][i] : ld_cg_u4(mid_of[1] + i), acc);
+            add8(pair == 2 ? mid_of[2][i] : ld_cg_u4(mid_of[2] + i), acc);
             const uint4 o = pack_acc(acc);
-            my_dst_half[i] = o;
+            peer_dst[i] = o;
             unpack8(o, x + (size_t) (my_beg + i) * 8);
         }
-    }
-    __syncthreads();
-
-    // stage 3: the pair's all-gather - the partner's half of the row is its own reduction
-    {
-        uint4* __restrict__ peer_dst = t.dst[pair_peer] + (size_t) slot * slice + my_beg;
-        for (int i = tid; i < my_len; i += blockDim.x) peer_dst[i] = my_dst_half[i];
     }
     __threadfence_system();
     __syncthreads();
@@ -277,6 +267,177 @@ __device__ __forceinline__ bool hier_step(const Ar6Table& t, float* __restrict__
         for (int i = tid; i < my_len; i += blockDim.x) unpack8(ld_cg_u4(peer + i), x + (size_t) (peer_beg + i) * 8);
     }
     return true;
+}
+
+// 4->6 Two-Shot WC: ranks 0 and 1 have zero input (skip Stage 1 TX completely); all 6 ranks own 1/6 in Stage 2
+// for balanced 5/6*B all-gather TX.  Exact same FP16 bits as summing active ranks 2,3,4,5 in member order.
+__global__ void __launch_bounds__(kAr6Threads) ar6_4to6_two_shot_kernel(Ar6Table t, float* __restrict__ x, int n_vec4,
+                                                                        uint32_t seq) {
+    __shared__ int aborted;
+    if (threadIdx.x == 0) aborted = 0;
+    __syncthreads();
+    const unsigned long long start_ns = t.timeout_ns != 0 ? ar6_clock_ns() : 0;
+    const int tid = threadIdx.x, G = t.gpus, r = t.rank;
+    const int slot = (int) (seq & (uint32_t) t.slot_mask);
+    const int slice = t.slice;
+
+    // Stage 1: only ranks 2..5 scatter their 1/6 slices to all 5 peers
+    if (r >= 2) {
+        for (int k = 0; k < G - 1; ++k) {
+            const int p = (r + 1 + k) % G;
+            const int pbeg = (p * n_vec4) / G, pend = ((p + 1) * n_vec4) / G;
+            uint4* __restrict__ peer_in = t.inbox[p] + (size_t) (slot * G + r) * slice;
+            for (int i = tid; i < pend - pbeg; i += blockDim.x) peer_in[i] = pack8(x + (size_t) (pbeg + i) * 8);
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (tid < G && tid != r) st_release_sys_u32(t.f1[tid] + slot * G + r, seq);
+    }
+    // Every rank waits only for active peers in {2,3,4,5} \ {r}
+    if (tid >= 2 && tid < G && tid != r)
+        (void) ar6_wait(t.f1[r] + slot * G + tid, seq, t, 1, 4, tid, start_ns, &aborted);
+    __syncthreads();
+    if (aborted) return;
+
+    // Stage 2a: reduce own 1/6 slice across active ranks 2..5 -> unpack to x & scatter directly to peers' dst
+    const int rbeg = (r * n_vec4) / G, rend = ((r + 1) * n_vec4) / G;
+    const int rlen = rend - rbeg;
+    uint4* __restrict__ my_dst = t.dst[r] + (size_t) slot * slice + rbeg;
+    for (int i = tid; i < rlen; i += blockDim.x) {
+        float acc[8];
+        for (int m = 2; m < G; ++m) {
+            const uint4 u = m == r ? pack8(x + (size_t) (rbeg + i) * 8)
+                                   : ld_cg_u4(t.inbox[r] + (size_t) (slot * G + m) * slice + i);
+            if (m == 2) set8(u, acc);
+            else add8(u, acc);
+        }
+        const uint4 o = pack_acc(acc);
+        my_dst[i] = o;
+        unpack8(o, x + (size_t) (rbeg + i) * 8);
+    }
+    __syncthreads();
+    for (int k = 0; k < G - 1; ++k) {
+        const int p = (r + 1 + k) % G;
+        uint4* __restrict__ peer_dst = t.dst[p] + (size_t) slot * slice + rbeg;
+        for (int i = tid; i < rlen; i += blockDim.x) peer_dst[i] = my_dst[i];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid < G && tid != r) st_release_sys_u32(t.f2[tid] + slot * G + r, seq);
+    if (tid < G && tid != r)
+        (void) ar6_wait(t.f2[r] + slot * G + tid, seq, t, 2, 4, tid, start_ns, &aborted);
+    __syncthreads();
+    if (aborted) return;
+
+    const uint4* __restrict__ dst = t.dst[r] + (size_t) slot * slice;
+    for (int i = tid; i < n_vec4; i += blockDim.x)
+        if (i < rbeg || i >= rend) unpack8(ld_cg_u4(dst + i), x + (size_t) i * 8);
+}
+
+// 4->6 Hier 2x2 (exploits PHB pairs (2,3) and (4,5)):
+// Stage 1: PHB pair RS (2<->3, 4<->5), 0 cross-root; ranks 0,1 wait for Stage 3 multicast.
+// Stage 2: 1-to-1 inter exchange (2<->4, 3<->5), 0 fan-in.
+// Stage 3: fused reduce + unpack + write to PHB partner AND multicast to rank 0 (from 2,3) / rank 1 (from 4,5).
+__global__ void __launch_bounds__(kAr6Threads) ar6_4to6_hier_kernel(Ar6Table t, float* __restrict__ x, int n_vec4,
+                                                                    uint32_t seq) {
+    __shared__ int aborted;
+    if (threadIdx.x == 0) aborted = 0;
+    __syncthreads();
+    const unsigned long long start_ns = t.timeout_ns != 0 ? ar6_clock_ns() : 0;
+    const int tid = threadIdx.x, G = t.gpus, r = t.rank;
+    const int slot = (int) (seq & (uint32_t) t.slot_mask);
+    const int slice = t.slice;
+    const int mid = n_vec4 >> 1;
+
+    if (r < 2) {
+        const int src0 = r == 0 ? 2 : 4;
+        const int src1 = r == 0 ? 3 : 5;
+        if (tid == 0) (void) ar6_wait(t.f3[r] + slot * G + src0, seq, t, 3, 5, src0, start_ns, &aborted);
+        if (tid == 1) (void) ar6_wait(t.f3[r] + slot * G + src1, seq, t, 3, 5, src1, start_ns, &aborted);
+        __syncthreads();
+        if (aborted) return;
+        const uint4* __restrict__ my_dst = t.dst[r] + (size_t) slot * slice;
+        for (int i = tid; i < n_vec4; i += blockDim.x) unpack8(ld_cg_u4(my_dst + i), x + (size_t) i * 8);
+        return;
+    }
+
+    const int lane = r & 1, pair_peer = r ^ 1;
+    const int inter = r < 4 ? r + 2 : r - 2;
+    const int zero_peer = r < 4 ? 0 : 1;
+    const int my_beg = lane == 0 ? 0 : mid, peer_beg = lane == 0 ? mid : 0;
+
+    // Stage 1: PHB pair RS
+    {
+        uint4* __restrict__ peer_in = t.inbox[pair_peer] + (size_t) (slot * G + r) * slice;
+        for (int i = tid; i < mid; i += blockDim.x) peer_in[i] = pack8(x + (size_t) (peer_beg + i) * 8);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        st_release_sys_u32(t.f1[pair_peer] + slot * G + r, seq);
+        (void) ar6_wait(t.f1[r] + slot * G + pair_peer, seq, t, 1, 5, pair_peer, start_ns, &aborted);
+    }
+    __syncthreads();
+    if (aborted) return;
+
+    // Fused Stage 1b + Stage 2a: sum pair -> store my_mid AND stream to 1-to-1 inter peer
+    uint4* __restrict__ my_mid = t.mid[r] + (size_t) slot * slice;
+    {
+        const uint4* __restrict__ pair_in = t.inbox[r] + (size_t) (slot * G + pair_peer) * slice;
+        uint4* __restrict__ inter_in = t.inbox[inter] + (size_t) (slot * G + r) * slice;
+        for (int i = tid; i < mid; i += blockDim.x) {
+            float acc[8];
+            const uint4 u = ld_cg_u4(pair_in + i);
+            set8(pack8(x + (size_t) (my_beg + i) * 8), acc);
+            add8(u, acc);
+            const uint4 m = pack_acc(acc);
+            my_mid[i] = m;
+            inter_in[i] = m;
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        st_release_sys_u32(t.f2[inter] + slot * G + r, seq);
+        (void) ar6_wait(t.f2[r] + slot * G + inter, seq, t, 2, 5, inter, start_ns, &aborted);
+    }
+    __syncthreads();
+    if (aborted) return;
+
+    // Stage 2b + Stage 3a: canonical pair order (pair1=2/3, pair2=4/5) -> unpack x + two separate contiguous WC bursts
+    // (one to PHB pair_peer, then one to zero_peer 0/1; never interleave two remote BAR1 targets in one loop!)
+    {
+        const uint4* __restrict__ inter_in = t.inbox[r] + (size_t) (slot * G + inter) * slice;
+        uint4* __restrict__ my_dst_half = t.dst[r] + (size_t) slot * slice + my_beg;
+        uint4* __restrict__ peer_dst = t.dst[pair_peer] + (size_t) slot * slice + my_beg;
+        for (int i = tid; i < mid; i += blockDim.x) {
+            float acc[8];
+            if (r < 4) {
+                set8(my_mid[i], acc);
+                add8(ld_cg_u4(inter_in + i), acc);
+            } else {
+                set8(ld_cg_u4(inter_in + i), acc);
+                add8(my_mid[i], acc);
+            }
+            const uint4 o = pack_acc(acc);
+            my_dst_half[i] = o;
+            peer_dst[i] = o;
+            unpack8(o, x + (size_t) (my_beg + i) * 8);
+        }
+        uint4* __restrict__ zero_dst = t.dst[zero_peer] + (size_t) slot * slice + my_beg;
+        for (int i = tid; i < mid; i += blockDim.x) zero_dst[i] = my_dst_half[i];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) st_release_sys_u32(t.f3[pair_peer] + slot * G + r, seq);
+    if (tid == 1) st_release_sys_u32(t.f3[zero_peer] + slot * G + r, seq);
+    if (tid == 0) (void) ar6_wait(t.f3[r] + slot * G + pair_peer, seq, t, 3, 5, pair_peer, start_ns, &aborted);
+    __syncthreads();
+    if (aborted) return;
+    {
+        const uint4* __restrict__ peer = t.dst[r] + (size_t) slot * slice + peer_beg;
+        for (int i = tid; i < mid; i += blockDim.x) unpack8(ld_cg_u4(peer + i), x + (size_t) (peer_beg + i) * 8);
+    }
 }
 
 __global__ void __launch_bounds__(kAr6Threads) ar6_two_shot_kernel(Ar6Table t, float* __restrict__ x, int n_vec4,
@@ -511,6 +672,13 @@ bool env_on(const char* name) {
 
 bool ar6_enabled() { return env_on("DS4_AR6_P2P"); }
 bool ar6_chunk_enabled() { return env_on("DS4_AR6_CHUNK_P2P"); }
+bool ar6_4to6_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("DS4_AR6_4TO6");
+        return e == nullptr || std::atoi(e) != 0;   // on by default when DS4_AR6_P2P=1 (DS4_AR6_4TO6=0 disables)
+    }();
+    return on;
+}
 
 int ar6_algo() {
     static const int a = [] {
@@ -669,6 +837,8 @@ Ar6Group* ar6_create(const std::vector<int>& ids, int max_elems, int slots, std:
         cudaFuncAttributes fa{};
         (void) cudaFuncGetAttributes(&fa, ar6_two_shot_kernel);
         (void) cudaFuncGetAttributes(&fa, ar6_hier_kernel);
+        (void) cudaFuncGetAttributes(&fa, ar6_4to6_two_shot_kernel);
+        (void) cudaFuncGetAttributes(&fa, ar6_4to6_hier_kernel);
         (void) cudaFuncGetAttributes(&fa, ar6_chunk_ring_kernel);
         (void) cudaGetLastError();
     }
@@ -738,6 +908,29 @@ Ar6Call allreduce_ar6(float* x, int n, Ar6Group& g, int mi, cudaStream_t s) {
     return Ar6Call::kLaunched;
 }
 
+Ar6Call allreduce_ar6_4to6(float* x, int n, Ar6Group& g, int mi, cudaStream_t s) {
+    if (!g.ready || x == nullptr || mi < 0 || mi >= g.gpus || n <= 0 || (n & 7) || n > g.max_elems)
+        return Ar6Call::kNotAr6;
+    if (ar6_failed(g))
+        return Ar6Call::kFailed;
+    if (((uintptr_t) x & 31u) != 0) {
+        ar6_mark_dead(g, mi, n, 0, "4to6 x is not 32-byte aligned");
+        return Ar6Call::kFailed;
+    }
+    const unsigned seq = g.rank_seq[mi].fetch_add(1, std::memory_order_relaxed) + 1;
+    const int n_vec4 = n / 8;
+    const int algo = ar6_algo();
+    const bool two = algo == 1 || (algo != 2 && (n * 2 <= kAr6TwoShotWire || (n & 15) != 0));
+    if (two) ar6_4to6_two_shot_kernel<<<1, kAr6Threads, 0, s>>>(g.table[mi], x, n_vec4, seq);
+    else ar6_4to6_hier_kernel<<<1, kAr6Threads, 0, s>>>(g.table[mi], x, n_vec4, seq);
+    const cudaError_t le = cudaPeekAtLastError();
+    if (le != cudaSuccess) {
+        ar6_mark_dead(g, mi, n, seq, cudaGetErrorString(le));
+        return Ar6Call::kFailed;
+    }
+    return Ar6Call::kLaunched;
+}
+
 void ar6_attach_chunk_bufs(Ar6Group& g, const std::vector<void*>& bufs, size_t bytes) {
     if (!g.ready || (int) bufs.size() != g.gpus) return;
     const size_t slot_u4 = (bytes / 16u) / (size_t) kAr6ChunkSlots;
@@ -795,9 +988,13 @@ std::string ar6_failure_text(const Ar6Group& g) {
     for (int r = 0; r < g.gpus; ++r) {
         const Ar6DiagEntry& e = g.diag->rank[r];
         if (e.error == 0) continue;
+        const char* aname = e.algo == 1 ? "two_shot"
+                            : e.algo == 3 ? "chunk_ring"
+                            : e.algo == 4 ? "4to6_2shot"
+                            : e.algo == 5 ? "4to6_hier"
+                                          : "hier";
         out += "AR6_TIMEOUT rank=" + std::to_string(r) + " seq=" + std::to_string(e.seq) + " stage=" +
-               std::to_string(e.stage) + " algo=" +
-               std::string(e.algo == 1 ? "two_shot" : (e.algo == 3 ? "chunk_ring" : "hier")) + " observed=[";
+               std::to_string(e.stage) + " algo=" + std::string(aname) + " observed=[";
         for (int j = 0; j < g.gpus; ++j) out += (j == 0 ? "" : ",") + std::to_string(e.observed[j]);
         out += "] elapsed_ms=" + std::to_string(e.elapsed_ns / 1000000ull) + " timeout_ms=" +
                std::to_string(e.timeout_ns / 1000000ull) + "\n";

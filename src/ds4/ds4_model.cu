@@ -23621,6 +23621,10 @@ struct Model::Impl {
             }
             if (!multi_put(l, mi, d, wp, err)) return false;
         }
+        const bool ar6_4to6_ok = nm == kAr6MaxGpus && ag.ar6 != nullptr && ar6_4to6_enabled() && !ar_post &&
+                                 T * D <= ag.ar6->max_elems && member(L0, 0).ahn == 0 && member(L0, 1).ahn == 0 &&
+                                 member(L0, 2).ahn > 0 && member(L0, 3).ahn > 0 && member(L0, 4).ahn > 0 &&
+                                 member(L0, 5).ahn > 0;
         if (NHL > 0) {
             x3::MvJob j[16];
             const int per = HQ / OG;
@@ -23628,10 +23632,17 @@ struct Model::Impl {
                 j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
             if (!mv_n(d, j, OG, err)) return false;
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
-        } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
+        } else if (!ar6_4to6_ok)
+            CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         bool ap = false;   // (DS4_AR_POST: hc_post done in the all-reduce)
         if (nm > 1) {
-            if (ar_post && !hs && (d.abl_r == nullptr || abl_on.empty())) {
+            if (ar6_4to6_ok) {
+                const Ar6Call r = allreduce_ar6_4to6(d.ao, T * D, *ag.ar6, mi, s);
+                if (r == Ar6Call::kNotAr6) {
+                    if (NHL == 0) CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));
+                    allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
+                }
+            } else if (ar_post && !hs && (d.abl_r == nullptr || abl_on.empty())) {
                 HcPost hp;
                 hp.res = d.h;
                 hp.post = d.a_post;
@@ -23730,7 +23741,7 @@ struct Model::Impl {
             }
             if (route_fusable(l, nx1, m1, D)) {   // (a GEMV not gone in reaches no routing; a routing, no publish)
                 // (DS4_X_EARLY: x into the request by the GEMV launch's extra blocks; not MAYA_MIXED_HELPER's lead)
-                const bool xe = x_early && !rh_lead && wp.nrow == 0;
+                const bool xe = x_early && !rh_lead;
                 bool xc = false;
                 const bool gv = gemv_f32_pair(l.gate_w, l.n_exp, d.glog, nx1->gate_w, nx1->n_exp, d.glog_a, d.x, D, s, T,
                                               1024, xe ? &preq->x[0][0] : nullptr, xe ? (size_t) kMaxDim : 0, &xc);
@@ -23740,7 +23751,7 @@ struct Model::Impl {
                     return false;
                 }
             } else if (rf_no_ahead) {
-                const bool xe = lead && x_early && !rh_lead && wp.nrow == 0;
+                const bool xe = lead && x_early && !rh_lead;
                 bool xc = false;
                 const bool gv = gemv_f32_pair(l.gate_w, l.n_exp, d.glog, GateW{}, 0, nullptr, d.x, D, s, T, 1024,
                                               xe ? &preq->x[0][0] : nullptr, xe ? (size_t) kMaxDim : 0, &xc);
@@ -23943,7 +23954,7 @@ struct Model::Impl {
                 std::fwrite(av.data(), 4, av.size(), acc_dump);
                 std::fflush(acc_dump);
             }
-            if (!fuse) CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
+            if (!fuse) std::swap(d.pre, d.f_pre);
             prof_mark(d, 5);
             return true;
         }

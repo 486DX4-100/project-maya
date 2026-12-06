@@ -82,6 +82,7 @@ struct Ar6Group {
 /// DS4_AR6_P2P (0: off, the engine unchanged), DS4_AR6_ALGO (0 auto by the wire size, 1 Two-Shot, 2 Hier 2x3)
 bool ar6_enabled();
 bool ar6_chunk_enabled();
+bool ar6_4to6_enabled();
 int ar6_algo();
 
 /// The six devices' buffers with peer access on every pair; nullptr and err set: the caller stays host-mapped
@@ -98,6 +99,9 @@ enum class Ar6Call { kLaunched, kNotAr6, kFailed };
 /// counter (g.rank_seq[mi]), spent after the deterministic checks below and so identical on every member call for
 /// call.  A wait that passes its deadline records itself in g.diag and the kernel returns (no endless spin).
 Ar6Call allreduce_ar6(float* x, int n, Ar6Group& g, int mi, cudaStream_t s);
+/// Specialized 4->6 decode all-reduce when ranks 0 and 1 have zero input (attention with 4 head-bearing GPUs 2..5):
+/// skips rank 0/1 sends and exploits PHB pairs (2,3) and (4,5).  Shares rank_seq and buffers with allreduce_ar6.
+Ar6Call allreduce_ar6_4to6(float* x, int n, Ar6Group& g, int mi, cudaStream_t s);
 /// Attach peer Chunk::y scratch buffers (one per GPU, >= bytes each) for 0-VRAM-overhead 6-GPU Ring chunk all-reduce.
 void ar6_attach_chunk_bufs(Ar6Group& g, const std::vector<void*>& bufs, size_t bytes);
 /// Multi-block 6-GPU Ring P2P all-reduce for large prefill chunks (n % 8 == 0, n >= 64, 0 extra VRAM via Chunk::y).
