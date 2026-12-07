@@ -21284,12 +21284,16 @@ struct Model::Impl {
         if (tp)
             for (Layer& l : L) l.pv_n = l.n_slots;
         ++lc_gen;
+        // Issue the tail-clear memset asynchronously across all lending devices first, then sync + retry any failure.
+        std::vector<size_t> b0s(chunks.size(), 0);
+        std::vector<cudaError_t> clr_err(chunks.size(), cudaSuccess);
         for (size_t di = 0; di < chunks.size(); ++di) {
             if (chunks[di] == nullptr || !chunks[di]->borrow) continue;
             Dev& d = devs[di];
             Chunk& c = *chunks[di];
             const size_t need = lay_chunk(c, C, nullptr, 2);
             const size_t b0 = (d.tail_bytes - need) & ~(size_t) 255;
+            b0s[di] = b0;
             // (DS4_LENT_RAM_GB: the experts about to be overwritten, each once: into RAM before the clear below)
             // (#884: a failed copy leaves nothing overwritten - the copies go off and the lend reads the files)
             if (lc_arena != nullptr && !c.tp_lend && !c.x3_lend && (cudaSetDevice(d.id) != cudaSuccess || !lent_take((int) di, b0)) &&
@@ -21300,29 +21304,48 @@ struct Model::Impl {
             }
             lay_chunk(c, C, d.tail + b0, 2);
             c.C = C;
+            cudaError_t e = cudaSetDevice(d.id);
+            if (e == cudaSuccess)   // (DS4_TEST_LEND_FAULT=clear: the first clear fails, a test aid)
+                e = lend_fault("clear") ? cudaErrorMemoryAllocation
+                                        : cudaMemsetAsync(d.tail + b0, 0, d.tail_bytes - b0, d.st);
+            clr_err[di] = e;
+        }
+        for (size_t di = 0; di < chunks.size(); ++di) {
+            if (chunks[di] == nullptr || !chunks[di]->borrow) continue;
+            Dev& d = devs[di];
+            Chunk& c = *chunks[di];
+            const size_t b0 = b0s[di];
             // (the clear writes over slots still mapped: a failure leaves them unknown - sticky, no later request runs;
             //  a device lent before this one is handed back by the caller's guard.  #884: an error it returned is
             //  cleared and the clear made once more first - a device that takes it is as after one clear)
-            struct Clear {
-                Dev& d;
-                size_t b0;
-                cudaError_t e = cudaSuccess;
-                int tries = 0;
-                void clear_error() { cudaGetLastError(); }
-                bool clear() {
-                    ++tries;
-                    e = cudaSetDevice(d.id);
-                    if (e == cudaSuccess)   // (DS4_TEST_LEND_FAULT=clear: the first clear fails, a test aid)
-                        e = lend_fault("clear") ? cudaErrorMemoryAllocation
-                                                : cudaMemsetAsync(d.tail + b0, 0, d.tail_bytes - b0, d.st);
-                    if (e == cudaSuccess) e = cudaStreamSynchronize(d.st);
-                    return e == cudaSuccess;
-                }
-            } clr{d, b0};
-            if (clear_retry(clr) && clr.tries > 1)
-                std::fprintf(stderr, "ds4: the prompt path's room on CUDA%d: its clear failed once and took the second "
-                                     "try - the request runs\n", d.id);
-            const cudaError_t e = clr.e;
+            cudaError_t e = clr_err[di];
+            if (e == cudaSuccess) {
+                e = cudaSetDevice(d.id);
+                if (e == cudaSuccess) e = cudaStreamSynchronize(d.st);
+            }
+            if (e != cudaSuccess) {
+                cudaGetLastError();
+                struct Clear {
+                    Dev& d;
+                    size_t b0;
+                    cudaError_t e = cudaSuccess;
+                    int tries = 0;
+                    void clear_error() { cudaGetLastError(); }
+                    bool clear() {
+                        ++tries;
+                        e = cudaSetDevice(d.id);
+                        if (e == cudaSuccess)
+                            e = lend_fault("clear") ? cudaErrorMemoryAllocation
+                                                    : cudaMemsetAsync(d.tail + b0, 0, d.tail_bytes - b0, d.st);
+                        if (e == cudaSuccess) e = cudaStreamSynchronize(d.st);
+                        return e == cudaSuccess;
+                    }
+                } clr{d, b0};
+                if (clear_retry(clr))
+                    std::fprintf(stderr, "ds4: the prompt path's room on CUDA%d: its clear failed once and took the second "
+                                         "try - the request runs\n", d.id);
+                e = clr.e;
+            }
             if (e != cudaSuccess) {
                 lend_broken = true;
                 err = std::string("the prompt path's room on CUDA") + std::to_string(d.id) + ": " +
@@ -21535,8 +21558,7 @@ struct Model::Impl {
         }
         if (L[(size_t) jobs[0].layer].lay.fmt != gg::kFmtMXFP4) {   // (DS4_EXL3_LEND) the cache's experts, from RAM
             const double t0 = now_ms();
-            std::string e2;
-            for (size_t i = 0; i < jobs.size() && !broken; ++i) {
+            for (size_t i = 0; i < jobs.size(); ++i) {
                 const Layer& l = L[(size_t) jobs[i].layer];
                 const int e = jobs[i].e;
                 if (l.lay.fmt == gg::kFmtMXFP4 || l.hh[(size_t) e][0] == nullptr) {   // (no copy in RAM: no cache slot's)
@@ -21544,18 +21566,42 @@ struct Model::Impl {
                     why = "layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " lent without a copy in RAM";
                     break;
                 }
-                for (int m = 0; m < l.nm && !broken; ++m) {
-                    const Layer& x = member(l, m);
-                    const Dev& dv = devs[(size_t) x.dev];
-                    if (cudaSetDevice(dv.id) != cudaSuccess ||
-                        !stream_expert(l, m, e, sat(l, x, l.slot[(size_t) e], unit(x)), dv.st, e2)) {
-                        broken = true;
-                        why = e2.empty() ? "a copy into its slot failed" : e2;
+            }
+            // Batched device-outer loop: keeps all 6 GPUs overlapping DMA almost immediately while cutting
+            // cudaSetDevice churn 30x+ and avoiding multi-thread CUDA driver lock contention on strided H2D copies.
+            if (!broken) {
+                constexpr size_t kBackBatch = 32;
+                std::string e2;
+                for (size_t b = 0; b < jobs.size() && !broken; b += kBackBatch) {
+                    const size_t be = std::min(jobs.size(), b + kBackBatch);
+                    for (size_t di = 0; di < devs.size() && !broken; ++di) {
+                        const Dev& dv = devs[di];
+                        bool set = false;
+                        for (size_t i = b; i < be && !broken; ++i) {
+                            const Layer& l = L[(size_t) jobs[i].layer];
+                            const int e = jobs[i].e;
+                            for (int m = 0; m < l.nm && !broken; ++m) {
+                                const Layer& x = member(l, m);
+                                if (x.dev != (int) di) continue;
+                                if (!set) {
+                                    if (cudaSetDevice(dv.id) != cudaSuccess) {
+                                        broken = true;
+                                        why = "cudaSetDevice failed on CUDA" + std::to_string(dv.id);
+                                        break;
+                                    }
+                                    set = true;
+                                }
+                                if (!stream_expert(l, m, e, sat(l, x, l.slot[(size_t) e], unit(x)), dv.st, e2)) {
+                                    broken = true;
+                                    why = e2.empty() ? "a copy into its slot failed" : e2;
+                                }
+                            }
+                        }
                     }
                 }
+                for (const Dev& dv : devs)
+                    if (cudaSetDevice(dv.id) != cudaSuccess || cudaStreamSynchronize(dv.st) != cudaSuccess) broken = true;
             }
-            for (const Dev& dv : devs)
-                if (cudaSetDevice(dv.id) != cudaSuccess || cudaStreamSynchronize(dv.st) != cudaSuccess) broken = true;
             if (broken) {
                 lend_broken = true;
                 std::fprintf(stderr, "ds4: the prompt path's room: the expert cache's slots were not copied back (%s) - "
@@ -22460,10 +22506,10 @@ struct Model::Impl {
                     progress(run.p0[reported - 1] + run.T[reported - 1] - run.p0[0]);
             }
             if (all) break;
-            // (DS4_RUN_POLL_MS, 50: how often it looks whether the devices are done; the progress stays at 50 ms)
+            // (DS4_RUN_POLL_MS, 2: how often it looks whether the devices are done; progress stays at 50 ms)
             static const int run_poll = [] {
                 const char* v = std::getenv("DS4_RUN_POLL_MS");
-                return v != nullptr ? std::max(1, std::min(50, std::atoi(v))) : 50;
+                return v != nullptr ? std::max(1, std::min(50, std::atoi(v))) : 2;
             }();
             for (int waited = 0; waited < 50; waited += run_poll) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(run_poll));
@@ -25351,6 +25397,10 @@ bool Model::feed_part_(const FeedPlan& plan, const int* tokens, int k0, int k1, 
 }
 int Model::prompt_chunk() const { return p_->chunk; }
 int Model::pipeline_stages() const { return std::max(1, (int) p_->groups.size()); }
+int Model::yoco_tail_rows() const {
+    const int yl = p_->yoco_layer();
+    return yl > 0 ? p_->yoco_keep(yl) : 0;
+}
 int Model::reserve_short_mib() const { return p_->reserve_short_mib; }
 void Model::set_progress(std::function<void(int64_t)> f) { p_->progress = std::move(f); }
 void Model::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }

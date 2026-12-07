@@ -276,6 +276,8 @@ public:
     /// another): a read of that many chunks keeps them all busy - --parallel's prompt pieces are that many chunks.
     int prompt_chunk() const;
     int pipeline_stages() const;
+    /// Rows at a prompt's tail that must run through all post-YOCO layers (0 if the model has no YOCO skip).
+    int yoco_tail_rows() const;
     /// Called from feed() while a run of chunks goes through the layers, with the tokens done so far.
     void set_progress(std::function<void(int64_t)> f);
     /// Asked while a run of chunks goes through the layers: true (a Stop) ends it early - one GPU after the layer it is

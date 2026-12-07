@@ -3162,7 +3162,23 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             read_line.pop_front();
             const bool alone = read_line.empty() && !answering;
             size_t piece = alone ? a->r.ids.size() : read_piece_now();
-            if (answering && mixed_cap_now() > 0) piece = std::min(piece, (mixed_cap_now() + 63) / 64 * 64);
+            if (answering && mixed_cap_now() > 0) {
+                const size_t cap = (mixed_cap_now() + 63) / 64 * 64;
+                piece = std::min(piece, cap);
+                // Inside a YOCO model's full-layer tail (every layer runs instead of half), scale the mixed piece
+                // down so its wall time matches earlier skipped pieces and avoids a 2x decoder stall at the prompt end.
+                static const bool tail_balance = [] {
+                    const char* v = ds4_env("DS4_MIXED_TAIL_BALANCE");
+                    return v == nullptr || std::atoi(v) != 0;
+                }();
+                const size_t yt = tail_balance ? (size_t) std::max(0, m.yoco_tail_rows()) : 0;
+                const size_t rem = a->r.ids.size() > a->P.done ? a->r.ids.size() - a->P.done : 0;
+                if (yt > 0 && cap >= 1024 && rem < yt + cap) {
+                    const size_t skip = rem > yt ? rem - yt : 0;
+                    const size_t tcap = std::max<size_t>(512, ((cap + skip) / 2) / 64 * 64);
+                    piece = std::min(piece, tcap);
+                }
+            }
             if (!a->done) read_turn(*a, piece, alone, alone);
             if (a->reading && !a->done) {   // (arrival: the prompt in front keeps its turn, the later ones wait for it)
                 if (read_pieces) read_line.push_back(a);
