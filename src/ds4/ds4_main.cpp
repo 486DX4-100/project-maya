@@ -2424,8 +2424,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::fprintf(stderr, "ds4 spec-adaptive: cost, ms a step by its rows: %s\n", dc->text().c_str());
         };
         const int nseq = m.seq_count();
+        const double dyn_kv_idle_s = [&] {
+            const char* v = ds4_env("DS4_DYN_KV_IDLE_S");
+            if (v == nullptr) return 15.0;
+            char* end = nullptr;
+            const double x = std::strtod(v, &end);
+            return end != v && std::isfinite(x) && x > 0.0 ? x : 0.0;
+        }();
         std::vector<long long> seq_rid((size_t) nseq, -1);   // the request in each conversation (-1: idle)
         std::vector<uint64_t> seq_used((size_t) nseq, 0);    // (the least recently used goes first)
+        std::vector<double> seq_idle_ms((size_t) nseq, now_ms());
+        double last_idle_reap_ms = 0.0;
         std::vector<std::vector<Pic>> held_of((size_t) nseq);   // the pictures each one holds (`held`: the bound one's)
         std::vector<maya::ds4::PartWay> partway_of((size_t) nseq);   // each one's part-way state (`partway`)
         uint64_t use_clock = 0;
@@ -2510,6 +2519,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const auto release = [&](const Act& a) {   // (its conversation free for the next request)
             seq_rid[(size_t) a.seq] = -1;
             seq_used[(size_t) a.seq] = ++use_clock;
+            seq_idle_ms[(size_t) a.seq] = now_ms();
             in.forget(a.r.rid);
             if (lk_owner == a.r.rid) lk_owner = -1;
         };
@@ -2632,10 +2642,23 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             bind(best);
             seq_used[(size_t) best] = ++use_clock;
+            if (m.dyn_kv_enabled() && !m.ensure_seq_kv(best, (int64_t) r.ids.size() + 64, err)) {
+                std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                fault_why = err;
+                std::printf("ERR %lld %s\n", r.rid, err.c_str());
+                end_note();
+                std::printf("DONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.rid, r.ids.size());
+                std::fflush(stdout);
+                in.forget(r.rid);
+                seq_idle_ms[(size_t) best] = now_ms();
+                end_if_broken();
+                return;
+            }
             if (acts.empty()) m.begin_request();   // (DISK_SKIP_AUTO: between requests only - none runs now)
             const long long rid = r.rid;
             if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P)) {
                 in.forget(rid);
+                seq_idle_ms[(size_t) best] = now_ms();
                 end_if_broken();
                 return;
             }
@@ -2648,6 +2671,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 read_turn(*a, r.ids.size(), false, acts.empty());
                 if (a->ended) {
                     in.forget(rid);
+                    seq_idle_ms[(size_t) best] = now_ms();
                     end_if_broken();
                     return;
                 }
@@ -2666,8 +2690,41 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // turns - a token of every answer running (a round), or the next prompt's piece, in turn.  A line outranks a
         // turn, so every request that came is admitted before the next one; nothing polls: with no request running
         // the engine waits for a line
+        const auto reap_idle_kv = [&](bool force_check) {
+            if (!m.dyn_kv_enabled() || dyn_kv_idle_s <= 0.0) return;
+            const double now = now_ms();
+            if (!force_check && now - last_idle_reap_ms < 1000.0) return;
+            last_idle_reap_ms = now;
+            const double ttl_ms = dyn_kv_idle_s * 1000.0;
+            bool any_due = false;
+            for (int s = 1; s < nseq; ++s)
+                if (seq_rid[(size_t) s] < 0 && m.seq_has_kv(s) && now - seq_idle_ms[(size_t) s] >= ttl_ms) {
+                    any_due = true;
+                    break;
+                }
+            if (!any_due) return;
+            const int prev = m.seq_bound();
+            for (int s = 1; s < nseq; ++s) {
+                if (seq_rid[(size_t) s] >= 0 || !m.seq_has_kv(s)) continue;
+                if (now - seq_idle_ms[(size_t) s] < ttl_ms) continue;
+                beat();
+                bind(s);
+                if (slot_max > 0) slot_put(" dyn-kv-idle");
+                m.reset();
+                held.clear();
+                partway = {};
+                m.release_seq_kv(s);
+                seq_idle_ms[(size_t) s] = now_ms();
+                beat();
+            }
+            const int target_bind = (prev >= 0 && prev < nseq && (prev == 0 || m.seq_has_kv(prev))) ? prev : 0;
+            if (m.seq_bound() != target_bind) bind(target_bind);
+        };
         enum : int { kTurn = 1, kLine = 2 };
-        maya::ds4::evt::Engine eng;
+        maya::ds4::evt::Engine eng(
+            m.dyn_kv_enabled() && dyn_kv_idle_s > 0.0 ? std::function<void()>([&] { reap_idle_kv(true); })
+                                                      : std::function<void()>{},
+            m.dyn_kv_enabled() && dyn_kv_idle_s > 0.0 ? 1000 : 0);
         bool quit = false;
         bool turn_queued = false;   // (one turn in the queue at a time: each queues the next as it ends)
         int rounds = 0;             // (the rounds since the last piece, and their time; the last piece's time)
@@ -2702,6 +2759,24 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::deque<PipeGroup> pipe_q;   // in flight, oldest first (two at most)
         const int pipe_min = std::max(2, env_count("MAYA_DS4_PIPE_MIN", 4));
         const auto pipe_put = [&](const std::vector<Act*>& grp) -> bool {
+            if (m.dyn_kv_enabled()) {
+                for (Act* a : grp) {
+                    if (a->seq <= 0) continue;
+                    const int64_t need_tok = m.seq_pos(a->seq) + 1;
+                    if (!m.seq_has_kv(a->seq) || need_tok > m.seq_kv_cap(a->seq)) {
+                        if (pipe_drain_fn) pipe_drain_fn();
+                        if (!m.ensure_seq_kv(a->seq, need_tok, err)) {
+                            std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                            fault_why = err;
+                            for (Act* x : grp) {
+                                x->finish = "cancel";
+                                x->done = true;
+                            }
+                            return false;
+                        }
+                    }
+                }
+            }
             PipeGroup pg;
             pg.slot = pipe_q.empty() ? 0 : pipe_q.back().slot ^ 1;
             std::vector<int> sv, tv;
@@ -2761,7 +2836,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const bool several = acts.size() > 1;
             for (auto& ap : acts) {
                 Act& a = *ap;
-                if (a.reading || a.inflight) continue;
+                if (a.done || a.reading || a.inflight) continue;
                 if (a.held) {   // (its token written last round: its step now)
                     a.held = false;
                     if (in.stopped(a.r.rid)) {
@@ -3242,6 +3317,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // then the next turn - or, none running, idle
         settle = [&] {
             if (reap(false)) admit_waiting();
+            if (pipe_q.empty()) reap_idle_kv(false);
             if (!acts.empty()) {
                 queue_turn();
                 return;
@@ -3299,6 +3375,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 bind(s);
                 slot_put(" as the parallel engine ended");
             }
+        }
+        if (m.dyn_kv_enabled()) {
+            for (int s = 1; s < nseq; ++s)
+                if (m.seq_has_kv(s)) m.release_seq_kv(s);
         }
     }
     // the engine ends (QUIT or the end of its input): the conversation in the model is set aside, and every one in

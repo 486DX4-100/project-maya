@@ -312,6 +312,11 @@ public:
     int seq_bound() const;
     int64_t seq_pos(int s) const;
     const std::vector<int32_t>& seq_tokens(int s) const;
+    bool dyn_kv_enabled() const;
+    bool seq_has_kv(int seq) const;
+    int64_t seq_kv_cap(int seq) const;
+    bool ensure_seq_kv(int seq, int64_t min_tokens, std::string& err);
+    void release_seq_kv(int seq);
     /// One token into each of n conversations (distinct, n <= 16, each at its own next position) through the model
     /// together: the dense weights and the experts the rows share read once for all of them, each row's attention on
     /// its own conversation's rings and KV.  Row i's logits stay for sample_multi(i, ...), with the penalties

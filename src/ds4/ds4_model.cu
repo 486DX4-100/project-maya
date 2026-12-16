@@ -13,6 +13,7 @@
 #include "ds4_model.hpp"
 #include "ds4_knobs.hpp"
 #include "ds4_borrow.hpp"
+#include "ds4_dyn_kv.hpp"
 #include "ds4_cache_swap.hpp"
 #include "ds4_cpu_exl3.hpp"
 #include "ds4_ablate.hpp"
@@ -726,6 +727,7 @@ struct Dev {
     // the region's end and the experts under them are read back into their slots after it
     uint8_t* tail = nullptr;
     size_t tail_bytes = 0, tail_step = 0;
+    size_t kv_tail_floor = 0, dyn_kv_used = 0;
     int tail_k = 0;
     // (--parallel) a multi step's new compressed rows of each row's conversation gathered for the other groups' readers:
     // kWin ckv rows, then kWin index-key rows
@@ -981,6 +983,12 @@ struct Layer {
     // vram_base, [n_main, n_slots) in the tail region, xstep apart from xbase; pv_n: a run's VRAM slots - those past it
     // lie under the run's buffers (their experts streamed in like the CPU lane's, read back after it) - n_slots outside
     int n_main = 0, pv_n = 0;
+    int n_vram_init = 0, kv_pv_n = 0;
+    struct KvHeld {
+        int e = 0, slot = 0;
+    };
+    std::vector<KvHeld> kv_held;
+    std::vector<uint8_t> kv_held_mask;
     uint8_t* xbase = nullptr;
     size_t xstep = 0;
     // a prompt read in parts that keeps its lend between them (lend_hold): expert -> 1 while its slot lies under the
@@ -1655,6 +1663,9 @@ struct Model::Impl {
         Check ck[3];
         std::vector<Check> mk;
         bool slot_held = false;
+        bool kv_live = false;
+        int64_t kv_cap = 0;
+        std::vector<size_t> kv_off, kv_sz;           // [device] in d.tail when dyn_kv is active
         std::vector<uint8_t*> win;                   // [layer member] (sq_base[layer] + member)
         std::vector<float*> c_kv, c_score;
         std::vector<std::vector<uint8_t*>> ckv, ik;   // [source][device]
@@ -1662,6 +1673,9 @@ struct Model::Impl {
     std::vector<SeqState> sqs;   // empty: one conversation (Options::seqs 1)
     int sq_bound = 0;
     std::vector<int> sq_base;
+    bool dyn_kv = false;
+    int64_t dyn_kv_init = 65536;
+    std::vector<int> dyn_kv_order;
     std::vector<int> mrows;      // the last multi step's rows' conversations (sample_multi)
     std::vector<uint32_t> prof;       // [nl][n_exp] routed-expert hits
     // ... as loaded (--no-expert-cache: what the flow's early reads go by, so a prompt is streamed and summed in the
@@ -2781,12 +2795,24 @@ struct Model::Impl {
     }
     Layer& kv_lead(Layer& l0) { return member(l0, kv_lead_mi(l0)); }
     const Layer& kv_lead(const Layer& l0) const { return member(l0, kv_lead_mi(l0)); }
+    bool src_has_ckv(size_t j, size_t di) const {
+        if (!sqs.empty()) return j < sqs[0].ckv.size() && di < sqs[0].ckv[j].size() && sqs[0].ckv[j][di] != nullptr;
+        return j < srcs.size() && di < srcs[j].ckv.size() && srcs[j].ckv[di] != nullptr;
+    }
+    bool src_has_ik(size_t j, size_t di) const {
+        if (!sqs.empty()) return j < sqs[0].ik.size() && di < sqs[0].ik[j].size() && sqs[0].ik[j][di] != nullptr;
+        return j < srcs.size() && di < srcs[j].ik.size() && srcs[j].ik[di] != nullptr;
+    }
+    static bool kv_held_ex(const Layer& l, int e) {
+        return e >= 0 && (size_t) e < l.kv_held_mask.size() && l.kv_held_mask[(size_t) e] != 0;
+    }
     int kv_src_dev(const Src& s) const {
+        const size_t j = (size_t) (&s - srcs.data());
         const Layer& l0 = L[(size_t) s.layer];
         const int d0 = kv_lead(l0).dev;
-        if (d0 >= 0 && (size_t) d0 < s.ckv.size() && s.ckv[(size_t) d0] != nullptr) return d0;
+        if (d0 >= 0 && src_has_ckv(j, (size_t) d0)) return d0;
         for (size_t di = 0; di < s.ckv.size(); ++di)
-            if (s.ckv[di] != nullptr) return (int) di;
+            if (src_has_ckv(j, di)) return (int) di;
         return l0.dev;
     }
     // bytes of a VRAM slot of l's experts (a member's part of each, in a group)
@@ -2822,6 +2848,35 @@ struct Model::Impl {
     static bool tp_borrow_on() {
         const auto on = [](const char* v) { return v != nullptr && std::atoi(v) != 0; };
         return on(ds4_env("DS4_TP_BORROW")) && on(std::getenv("DS4_FLOW_TP"));
+    }
+    static bool dyn_kv_env_on() {
+        const char* v = ds4_env("DS4_DYN_KV");
+        return v != nullptr && std::atoi(v) != 0;
+    }
+    static int64_t dyn_kv_init_env() {
+        const char* v = ds4_env("DS4_DYN_KV_INIT");
+        if (v == nullptr || *v == 0) return 65536;
+        const long long x = std::atoll(v);
+        return x > 0 ? (int64_t) x : 65536;
+    }
+    int64_t dyn_kv_tier_for(int64_t need) const {
+        return dyn_kv_tier(need, dyn_kv_init, o.max_context);
+    }
+    size_t dyn_kv_bytes(int di, int64_t cap_tok) const {
+        if (cap_tok <= 0) return 0;
+        size_t b = 0;
+        for (size_t j = 0; j < srcs.size(); ++j) {
+            const Src& s = srcs[j];
+            const int64_t rows = (cap_tok + std::max(1, s.ratio) - 1) / std::max(1, s.ratio) + 1;
+            if (src_has_ckv(j, (size_t) di)) b += align256((size_t) rows * ckv_rb());
+            if (src_has_ik(j, (size_t) di)) b += align256((size_t) rows * ik_rb());
+        }
+        return align256(b);
+    }
+    int rc_live(const Layer& l) const {
+        if (l.rc_n <= 0) return 0;
+        const int lim = l.kv_pv_n > 0 ? l.kv_pv_n : l.n_slots;
+        return std::max(0, std::min(l.rc_n, lim - l.rc_base));
     }
     // VRAM slot s of layer l, member x's part of it: u bytes a slot in its own allocation, the tail's xstep apart
     static uint8_t* sat(const Layer& l, const Layer& x, int s, size_t u) {
@@ -8395,10 +8450,16 @@ struct Model::Impl {
         // region, slot-major - the room a run of chunks lays its buffers out in (its chunk size's bytes, at the region's
         // end), the experts' slots the rest of the time
         std::vector<int> n_tail(L.size(), 0);
-        for (size_t di = 0; di < devs.size() && chunk > 0; ++di) {
-            if (di >= chunks.size() || chunks[di] == nullptr || !chunks[di]->borrow || chunks[di]->tp_lend) continue;
+        std::vector<size_t> kv_need(devs.size(), 0);
+        if (dyn_kv)
+            for (size_t di = 0; di < devs.size(); ++di)
+                kv_need[di] = (size_t) std::max(0, o.seqs - 1) * dyn_kv_bytes((int) di, o.max_context);
+        for (size_t di = 0; di < devs.size(); ++di) {
+            if (groups[(size_t) devs[di].grp].mem.size() > 1) continue;
+            const bool want_borrow = chunk > 0 && di < chunks.size() && chunks[di] != nullptr && chunks[di]->borrow &&
+                                     !chunks[di]->tp_lend;
+            if (!want_borrow && kv_need[di] == 0) continue;
             Dev& d = devs[di];
-            Chunk& c = *chunks[di];
             size_t step = 0;
             int min_slots = 1 << 30;
             for (const Layer& l : L)
@@ -8406,36 +8467,58 @@ struct Model::Impl {
                     step += align256(unit(l));
                     min_slots = std::min(min_slots, std::min(l.n_vram, l.n_exp));
                 }
-            const size_t need = lay_chunk(c, chunk, nullptr, 2) + 256;
+            if (step == 0 || min_slots <= 1) {
+                if (kv_need[di] > 0) {
+                    err = "DS4_DYN_KV: CUDA" + std::to_string(d.id) + " has too few VRAM expert slots (" +
+                          std::to_string(min_slots) + ") to reserve dynamic KV";
+                    return false;
+                }
+                continue;
+            }
+            const size_t cneed = want_borrow ? lay_chunk(*chunks[di], chunk, nullptr, 2) + 256 : 0;
+            const size_t need = cneed + kv_need[di] + (kv_need[di] > 0 && !want_borrow ? 256 : 0);
             // (the first device's tail is a picture's room too, kVisTail: as many slots a layer as that takes, when it
             //  is more - the tail stays expert slots between prompts and pictures, so it costs the decode nothing)
-            const size_t vneed = di == 0 && vis_mode == kVisTail ? vt.room_bytes() + 256 : 0;
+            const size_t vneed = di == 0 && vis_mode == kVisTail ? vt.room_bytes() + 256 + kv_need[di] : 0;
             // (an EXL3 lender: the cache's slots alone - the spare and the recent ones, whose experts RAM holds)
-            const int kmax = c.x3_lend ? std::min(min_slots - 1, recent_n) : min_slots - 1;
+            const int kmax = (!dyn_kv && want_borrow && chunks[di]->x3_lend)
+                                 ? std::min(min_slots - 1, recent_n)
+                                 : min_slots - 1;
             const int k = (int) std::min<size_t>((std::max(need, vneed) + step - 1) / step, (size_t) std::max(0, kmax));
             const size_t cap = (size_t) k * step;
+            if (kv_need[di] > cap) {
+                err = "DS4_DYN_KV: CUDA" + std::to_string(d.id) + " keeps too few experts in VRAM (" +
+                      std::to_string(min_slots) + " a layer, " + std::to_string(cap >> 20) + " MiB tail) for " +
+                      std::to_string(o.seqs - 1) + " dynamic KV slots (" + std::to_string(kv_need[di] >> 20) + " MiB)";
+                return false;
+            }
             if (vneed > cap)
                 std::fprintf(stderr, "ds4: CUDA%d keeps too few experts in VRAM (%d a layer) to lend a picture its room: "
                                      "a picture takes %.0f MiB of free memory while it is read\n",
                              d.id, min_slots, (double) vt.room_bytes() / (1 << 20));
-            if (cap < need) {   // (a device with few VRAM slots a layer: chunks as large as its tail holds)
+            if (want_borrow && cap < need) {   // (a device with few VRAM slots a layer: chunks as large as its tail holds)
+                Chunk& c = *chunks[di];
                 int c2 = chunk;
-                while (c2 > 256 && lay_chunk(c, c2, nullptr, 2) + 256 > cap) c2 = (c2 - 1) / 256 * 256;
-                if (lay_chunk(c, c2, nullptr, 2) + 256 > cap) {
+                while (c2 > 256 && lay_chunk(c, c2, nullptr, 2) + 256 + kv_need[di] > cap) c2 = (c2 - 1) / 256 * 256;
+                if (lay_chunk(c, c2, nullptr, 2) + 256 + kv_need[di] > cap) {
                     std::fprintf(stderr, "ds4: CUDA%d keeps too few experts in VRAM (%d a layer) to lend the prompt path "
                                          "its room: prompts in windows of %d\n", d.id, min_slots, kWin);
                     chunk = 0;
-                    for (int& t : n_tail) t = 0;
-                    break;
+                    if (kv_need[di] == 0) {
+                        for (int& t : n_tail) t = 0;
+                        break;
+                    }
+                } else {
+                    std::fprintf(stderr, "ds4: CUDA%d lends the prompt path room for chunks of %d tokens (not %d): %d VRAM "
+                                         "experts a layer\n", d.id, c2, chunk, min_slots);
+                    chunk = c2;
                 }
-                std::fprintf(stderr, "ds4: CUDA%d lends the prompt path room for chunks of %d tokens (not %d): %d VRAM "
-                                     "experts a layer\n", d.id, c2, chunk, min_slots);
-                chunk = c2;
             }
             uint8_t* t = nullptr;
             if (!dalloc(d, t, cap, err)) return false;
             d.tail = t;
             d.tail_bytes = cap;
+            d.kv_tail_floor = cap;
             d.tail_step = step;
             d.tail_k = k;
             d.experts += cap;
@@ -8447,20 +8530,23 @@ struct Model::Impl {
                     n_tail[(size_t) (&l - &L[0])] = k;
                     xoff += align256(unit(l));
                 }
-            if (o.verbose)
-                std::fprintf(stderr, "ds4: CUDA%d lends the prompt path up to %.2f GB of its experts' VRAM (%d slots a "
-                                     "layer) while a prompt runs: chunks of up to %d tokens\n", d.id, cap / 1e9, k, chunk);
+            if (o.verbose || kv_need[di] > 0)
+                std::fprintf(stderr, "ds4: CUDA%d tail pool: %.2f GB (%d slots a layer)%s%s\n", d.id, cap / 1e9, k,
+                             want_borrow && chunk > 0 ? (", prompt chunks up to " + std::to_string(chunk)).c_str() : "",
+                             kv_need[di] > 0 ? (", dynamic KV up to " + std::to_string(kv_need[di] >> 20) + " MiB").c_str() : "");
         }
-        // (DS4_TP_BORROW) a tensor-parallel group's lending members: one k for the group's layers (a slot past n_main
-        // lies in every member's tail: sat() takes each member's xbase / xstep), each member's tail k of its own parts
-        // of a slot of each of its layers, its buffers at the tail's end - k the most any member needs (tp_tail_k)
-        for (size_t gi = 0; gi < groups.size() && chunk > 0; ++gi) {
-            std::vector<int> mems;
-            for (int m : groups[gi].mem)
-                if ((size_t) m < chunks.size() && chunks[(size_t) m] != nullptr && chunks[(size_t) m]->tp_lend)
-                    mems.push_back(m);
-            if (mems.empty()) continue;
-            std::vector<size_t> step(mems.size(), 0), need(mems.size(), 0);
+        // (DS4_TP_BORROW / DS4_DYN_KV) a tensor-parallel group's lending members: one k for the group's layers
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            if (groups[gi].mem.size() < 2) continue;
+            bool any_tp_lend = false, any_kv = false;
+            for (int m : groups[gi].mem) {
+                if (chunk > 0 && (size_t) m < chunks.size() && chunks[(size_t) m] != nullptr && chunks[(size_t) m]->tp_lend)
+                    any_tp_lend = true;
+                if (kv_need[(size_t) m] > 0) any_kv = true;
+            }
+            if (!any_tp_lend && !any_kv) continue;
+            const std::vector<int>& mems = groups[gi].mem;
+            std::vector<size_t> step(mems.size(), 0), need(mems.size(), 0), kv_only(mems.size(), 0);
             int min_slots = 1 << 30;
             for (const Layer& l : L) {
                 if (l.grp != (int) gi || l.mtp) continue;
@@ -8469,13 +8555,21 @@ struct Model::Impl {
                     for (size_t i = 0; i < mems.size(); ++i)
                         if (member(l, m).dev == mems[i]) step[i] += align256(unit(member(l, m)));
             }
+            for (size_t i = 0; i < mems.size(); ++i) kv_only[i] = kv_need[(size_t) mems[i]];
             const auto needs = [&](int C) {
-                for (size_t i = 0; i < mems.size(); ++i) need[i] = lay_chunk(*chunks[(size_t) mems[i]], C, nullptr, 2);
+                for (size_t i = 0; i < mems.size(); ++i) {
+                    const size_t m = (size_t) mems[i];
+                    const size_t cn = (any_tp_lend && C > 0 && m < chunks.size() && chunks[m] != nullptr && chunks[m]->tp_lend)
+                                          ? lay_chunk(*chunks[m], C, nullptr, 2)
+                                          : 0;
+                    need[i] = cn + kv_only[i];
+                }
             };
             needs(chunk);
-            const bool gx3 = chunks[(size_t) mems[0]]->x3_lend;   // (an EXL3 group: the cache's slots alone)
-            const int k = tp_tail_k(need, step, gx3 ? std::min(min_slots - 1, recent_n) : min_slots - 1);
-            if (k > 0 && !tp_tail_fits(need, step, k)) {   // (few VRAM slots a layer: chunks the tails hold)
+            const bool gx3 = !dyn_kv && any_tp_lend && (size_t) mems[0] < chunks.size() &&
+                             chunks[(size_t) mems[0]] != nullptr && chunks[(size_t) mems[0]]->x3_lend;
+            int k = tp_tail_k(need, step, gx3 ? std::min(min_slots - 1, recent_n) : min_slots - 1);
+            if (any_tp_lend && k > 0 && !tp_tail_fits(need, step, k)) {   // (few VRAM slots a layer: chunks the tails hold)
                 int c2 = chunk;
                 while (c2 > 256 && !tp_tail_fits(need, step, k)) {
                     c2 = (c2 - 1) / 256 * 256;
@@ -8483,18 +8577,33 @@ struct Model::Impl {
                 }
                 if (tp_tail_fits(need, step, k)) {
                     std::fprintf(stderr, "ds4: CUDA%d's tensor-parallel group lends the prompt path room for chunks of "
-                                         "%d tokens (not %d): %d VRAM experts a layer (DS4_TP_BORROW)\n",
+                                         "%d tokens (not %d): %d VRAM experts a layer\n",
                                  devs[(size_t) mems[0]].id, c2, chunk, min_slots);
                     chunk = c2;
                 }
             }
             if (k <= 0 || !tp_tail_fits(need, step, k)) {
-                std::fprintf(stderr, "ds4: CUDA%d's tensor-parallel group keeps too few experts in VRAM (%d a layer) "
-                                     "to lend the prompt path its room: prompts in windows of %d (DS4_TP_BORROW)\n",
-                             devs[(size_t) mems[0]].id, min_slots, kWin);
-                chunk = 0;
-                for (int& t : n_tail) t = 0;
-                break;
+                if (any_kv) {
+                    k = tp_tail_k(kv_only, step, min_slots - 1);
+                    if (k <= 0 || !tp_tail_fits(kv_only, step, k)) {
+                        err = "DS4_DYN_KV: tensor-parallel group keeps too few experts in VRAM (" +
+                              std::to_string(min_slots) + " a layer) for dynamic KV slots";
+                        return false;
+                    }
+                    if (any_tp_lend) {
+                        std::fprintf(stderr, "ds4: CUDA%d's tensor-parallel group keeps too few experts in VRAM for prompt "
+                                             "borrow beside DS4_DYN_KV: prompts in windows of %d\n",
+                                     devs[(size_t) mems[0]].id, kWin);
+                        chunk = 0;
+                    }
+                } else {
+                    std::fprintf(stderr, "ds4: CUDA%d's tensor-parallel group keeps too few experts in VRAM (%d a layer) "
+                                         "to lend the prompt path its room: prompts in windows of %d (DS4_TP_BORROW)\n",
+                                 devs[(size_t) mems[0]].id, min_slots, kWin);
+                    chunk = 0;
+                    for (int& t : n_tail) t = 0;
+                    break;
+                }
             }
             for (size_t i = 0; i < mems.size(); ++i) {
                 Dev& d = devs[(size_t) mems[i]];
@@ -8504,6 +8613,7 @@ struct Model::Impl {
                 if (!dalloc(d, t, cap, err)) return false;
                 d.tail = t;
                 d.tail_bytes = cap;
+                d.kv_tail_floor = cap;
                 d.tail_step = step[i];
                 d.tail_k = k;
                 d.experts += cap;
@@ -8519,9 +8629,10 @@ struct Model::Impl {
                         n_tail[(size_t) (&l - &L[0])] = k;
                     }
                 }
-                std::fprintf(stderr, "ds4: CUDA%d lends the prompt path up to %.2f GB of its experts' VRAM (%d slots a "
-                                     "layer, its part of each) while a prompt runs: chunks of up to %d tokens "
-                                     "(DS4_TP_BORROW)\n", d.id, cap / 1e9, k, chunk);
+                if (o.verbose || any_tp_lend || kv_only[i] > 0)
+                    std::fprintf(stderr, "ds4: CUDA%d tail pool: %.2f GB (%d slots a layer)%s%s\n", d.id, cap / 1e9, k,
+                                 any_tp_lend && chunk > 0 ? (", prompt chunks up to " + std::to_string(chunk)).c_str() : "",
+                                 kv_only[i] > 0 ? (", dynamic KV up to " + std::to_string(kv_only[i] >> 20) + " MiB").c_str() : "");
             }
         }
         // (DS4_RECENT_FIT: the split against the default rule's - the layers it gave recent slots, the statics now and by
@@ -8605,7 +8716,7 @@ struct Model::Impl {
                 //  experts are copies of RAM's; a swap's spare moves among the layer's own slots and never into the tail,
                 //  where the expert it takes in - its RAM copy given up - could not stream while the slot is lent)
                 const Chunk* lc = (size_t) l.dev < chunks.size() ? chunks[(size_t) l.dev].get() : nullptr;
-                if (r > 0 && !l.mtp && lc != nullptr && lc->x3_lend) {
+                if (r > 0 && !l.mtp && ((lc != nullptr && lc->x3_lend) || dyn_kv)) {
                     l.spare_vram = l.n_vram;
                     l.rc_base = l.n_vram + 1;
                 }
@@ -8643,10 +8754,21 @@ struct Model::Impl {
             }
             // (the last n_tail slots - the coldest of them, and the cache's spare - in the device's tail region)
             l.n_main = l.n_slots - std::min(l.n_slots, n_tail[(size_t) (&l - &L[0])]);
+            l.n_vram_init = l.n_vram;
+            l.kv_pv_n = l.n_slots;
             l.pv_n = l.n_slots;
+            l.kv_held_mask.assign((size_t) l.n_exp, 0);
+            if (dyn_kv && !l.mtp && l.n_main > 0 && l.spare_vram >= l.n_main) {
+                for (int e = 0; e < l.n_exp; ++e)
+                    if (l.slot[(size_t) e] == l.n_main - 1) {
+                        l.slot[(size_t) e] = l.spare_vram;
+                        l.spare_vram = l.n_main - 1;
+                        break;
+                    }
+            }
             // (DS4_EXL3_LEND: the tail the cache's slots alone - an expert placed there has no copy in RAM to stream from)
-            if ((l.rc_n == 0 || l.n_main < l.rc_base) && l.n_main < l.n_slots && !l.mtp && chunks.size() > (size_t) l.dev &&
-                chunks[(size_t) l.dev] != nullptr && chunks[(size_t) l.dev]->x3_lend) {
+            if ((l.rc_n == 0 || l.n_main < l.rc_base) && l.n_main < l.n_slots && !l.mtp && !dyn_kv &&
+                chunks.size() > (size_t) l.dev && chunks[(size_t) l.dev] != nullptr && chunks[(size_t) l.dev]->x3_lend) {
                 err = "DS4_EXL3_LEND: layer " + std::to_string(l.il) + " keeps " + std::to_string(l.rc_n) +
                       " recent slots, its tail " + std::to_string(l.n_slots - l.n_main) +
                       " - fewer VRAM experts a layer than the lend needs (a smaller --prefill-chunk, or DS4_EXL3_LEND=0)";
@@ -8672,6 +8794,10 @@ struct Model::Impl {
                 for (int e = 0; e < l.n_exp; ++e) l.heat[(size_t) e] = (float) (p[e] * sc);
             }
             const int n_host = l.n_exp - l.n_vram;
+            int n_tail_static = 0;
+            if (dyn_kv && !file_experts && !l.mtp && l.lay.fmt != gg::kFmtMXFP4 && l.n_main < l.n_slots)
+                for (int e = 0; e < l.n_exp; ++e)
+                    if (l.slot[(size_t) e] >= l.n_main) ++n_tail_static;
             {   // the CPU lane's parts of an expert (in place: the whole expert, its pieces where the file has them)
                 size_t off = 0;
                 for (int r = 0; r < 3; ++r) {
@@ -8697,7 +8823,7 @@ struct Model::Impl {
                     eligible = (l.lay.k2[r] % 2) == 0;
                 if (eligible) {
                     const size_t bytes = (size_t) l.nm * l.hblob;
-                    const size_t slots = (size_t) n_host + (l.spare_vram >= 0 ? 1 : 0);
+                    const size_t slots = (size_t) n_host + (size_t) n_tail_static + (l.spare_vram >= 0 ? 1 : 0);
                     const uint64_t avail = ram_room();
                     if (bytes >= off && (avail == ~uint64_t{0} ||
                         (avail > ram_margin() && slots <= (avail - ram_margin()) / bytes))) {
@@ -8724,8 +8850,8 @@ struct Model::Impl {
                         l.hh[(size_t) e][0] = file_part(l, e);
                         l.host[(size_t) e] = l.hh[(size_t) e][0];
                     }
-            } else if (n_host > 0) {
-                const int n_parts = n_host + (l.spare_vram >= 0 ? 1 : 0);   // (+ the cache's spare)
+            } else if (n_host + n_tail_static > 0) {
+                const int n_parts = n_host + n_tail_static + (l.spare_vram >= 0 ? 1 : 0);   // (+ the cache's spare)
                 const size_t bytes = (size_t) n_parts * l.hl.bytes;
                 for (int X = 0; X < NH; ++X) {
                     void* m = node_map(bytes, X, NH);
@@ -8737,7 +8863,8 @@ struct Model::Impl {
                     host_maps.emplace_back(m, bytes);
                     int hi = 0;
                     for (int e = 0; e < l.n_exp; ++e)
-                        if (l.slot[(size_t) e] < 0) l.hh[(size_t) e][(size_t) X] = (uint8_t*) m + (size_t) (hi++) * l.hl.bytes;
+                        if (l.slot[(size_t) e] < 0 || (n_tail_static > 0 && l.slot[(size_t) e] >= l.n_main))
+                            l.hh[(size_t) e][(size_t) X] = (uint8_t*) m + (size_t) (hi++) * l.hl.bytes;
                     if (l.spare_vram >= 0) l.spare_host[(size_t) X] = (uint8_t*) m + (size_t) hi * l.hl.bytes;
                 }
                 for (int e = 0; e < l.n_exp; ++e)
@@ -10169,11 +10296,12 @@ struct Model::Impl {
                         }
                         if (drop_cache)
                             os::advise(pk.fds[(size_t) l.region_file[(size_t) e]], l.region_off[(size_t) e], l.region_bytes[(size_t) e], false);
-                    } else if (!file_experts) {
+                    }
+                    if (!file_experts && l.hh[(size_t) e][0] != nullptr) {
                         for (int X = 0; X < NH; ++X) repack_part(l, region.data(), X, l.hh[(size_t) e][(size_t) X]);
                         // copied into RAM: the pages are dead.  In place (file_experts) the CPU lane's experts *are*
                         // the cache, and only the VRAM ones' pages go, as they already did.
-                        if (drop_cache && (e >= (int) l.esplit.size() || !l.esplit[(size_t) e]))
+                        if (l.slot[(size_t) e] < 0 && drop_cache && (e >= (int) l.esplit.size() || !l.esplit[(size_t) e]))
                             os::advise(pk.fds[(size_t) l.region_file[(size_t) e]], l.region_off[(size_t) e],
                                        l.region_bytes[(size_t) e], false);
                     }
@@ -10557,6 +10685,19 @@ struct Model::Impl {
     // ---- --parallel: several conversations (Options::seqs), each its own rings, partial groups and KV
     bool alloc_seqs(std::string& err) {
         const int n = std::max(1, o.seqs);
+        if (dyn_kv_env_on()) {
+            bool has_mixed = false;
+            for (const Layer& l : L) has_mixed = has_mixed || l.n_cls > 1;
+            if (n <= 1) {
+                std::fprintf(stderr, "ds4: DS4_DYN_KV=1 inactive (--parallel %d)\n", n);
+            } else if (part_srv || front_only || !o.remote_part.empty() || has_mixed) {
+                std::fprintf(stderr, "ds4: DS4_DYN_KV=1 disabled (%s)\n",
+                             has_mixed ? "mixed-precision quant" : "pool/remote-part mode");
+            } else {
+                dyn_kv = true;
+                dyn_kv_init = std::clamp(dyn_kv_init_env(), std::min<int64_t>(8192, o.max_context), o.max_context);
+            }
+        }
         if (n == 1) return true;
         if (const char* v = ds4_env("DS4_MULTI_ATTN")) {   // (MAYA_DS4_MULTI_ATTN)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
@@ -10574,6 +10715,7 @@ struct Model::Impl {
         sqs.assign((size_t) n, SeqState{});
         std::vector<size_t> before(devs.size());
         for (size_t di = 0; di < devs.size(); ++di) before[di] = devs[di].caches;
+        size_t saved_kv = 0;
         for (int s = 0; s < n; ++s) {
             SeqState& q = sqs[(size_t) s];
             q.win.assign((size_t) nmem, nullptr);
@@ -10581,6 +10723,10 @@ struct Model::Impl {
             q.c_score.assign((size_t) nmem, nullptr);
             q.ckv.assign(srcs.size(), std::vector<uint8_t*>(devs.size(), nullptr));
             q.ik.assign(srcs.size(), std::vector<uint8_t*>(devs.size(), nullptr));
+            q.kv_live = (s == 0) || !dyn_kv;
+            q.kv_cap = q.kv_live ? o.max_context : 0;
+            q.kv_off.assign(devs.size(), 0);
+            q.kv_sz.assign(devs.size(), 0);
             for (size_t i = 0; i < L.size(); ++i)
                 for (int m = 0; m < L[i].nm; ++m) {
                     Layer& l = member(L[i], m);
@@ -10605,12 +10751,15 @@ struct Model::Impl {
                         q.ik[j][di] = sr.ik[di];
                         continue;
                     }
+                    if (dyn_kv) continue;
                     Dev& d = devs[di];
                     if (sr.ckv[di] != nullptr && !dalloc(d, q.ckv[j][di], (size_t) sr.cap * ckv_rb(), err, &d.caches))
                         return false;
                     if (sr.ik[di] != nullptr && !dalloc(d, q.ik[j][di], (size_t) sr.cap * ik_rb(), err, &d.caches))
                         return false;
                 }
+            if (s > 0 && dyn_kv)
+                for (size_t di = 0; di < devs.size(); ++di) saved_kv += dyn_kv_bytes((int) di, o.max_context);
         }
         for (Dev& d : devs)
             if (!dalloc(d, d.mstage, (size_t) kWin * (ckv_rb() + ik_rb()), err)) return false;
@@ -10630,7 +10779,626 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di) more += (double) (devs[di].caches - before[di]);
         std::fprintf(stderr, "ds4: --parallel %d: %d conversations at once, each its own rings and KV (%.2f GB more "
                              "VRAM for the other %d, from the experts' room)\n", n, n, more / 1e9, n - 1);
+        if (dyn_kv) {
+            size_t init_slot_b = 0, max_slot_b = 0;
+            for (size_t di = 0; di < devs.size(); ++di) {
+                init_slot_b += dyn_kv_bytes((int) di, dyn_kv_init);
+                max_slot_b += dyn_kv_bytes((int) di, o.max_context);
+            }
+            const char* idlev = ds4_env("DS4_DYN_KV_IDLE_S");
+            const double idle_s = (idlev != nullptr && *idlev != 0) ? std::max(0.0, std::atof(idlev)) : 15.0;
+            std::fprintf(stderr,
+                         "ds4: DS4_DYN_KV=1: slot 0 permanent; slots 1..%d lazy from experts' tail (saved %.2f GB upfront, "
+                         "init %lldK = %.2f GB/slot, max %lldK = %.2f GB/slot, idle %.0fs)\n",
+                         n - 1, saved_kv / 1e9, (long long) (dyn_kv_init >> 10), init_slot_b / 1e9,
+                         (long long) (o.max_context >> 10), max_slot_b / 1e9, idle_s);
+        }
         return true;
+    }
+
+    void dyn_kv_set_host(Layer& l, int e) {
+        if (l.lay.fmt == gg::kFmtMXFP4) l.host[(size_t) e] = (uint8_t*) mx_mat(l, e, 0);
+        else if (file_experts) {
+            l.hh[(size_t) e][0] = file_part(l, e);
+            l.host[(size_t) e] = l.hh[(size_t) e][0];
+        } else
+            l.host[(size_t) e] = l.hh[(size_t) e][0];
+    }
+
+    bool dyn_kv_restore_jobs(const std::vector<std::pair<int, int>>& jobs, std::string& err) {
+        if (jobs.empty()) return true;
+        bool broken = false;
+        std::string why;
+        constexpr size_t kBackBatch = 32;
+        if (L[(size_t) jobs[0].first].lay.fmt != gg::kFmtMXFP4 && file_experts) {
+            size_t maxr = 0, maxb = 0;
+            for (const auto& jb : jobs) {
+                const Layer& l = L[(size_t) jb.first];
+                maxb = std::max(maxb, l.blob);
+                maxr = std::max<size_t>(maxr, l.region_bytes[(size_t) jb.second]);
+            }
+            std::vector<uint8_t> reg(maxr), stage(maxb), half(maxb);
+            for (const auto& jb : jobs) {
+                const Layer& l = L[(size_t) jb.first];
+                const int e = jb.second;
+                const bool ok_read = e < (int) l.esplit.size() && l.esplit[(size_t) e]
+                                         ? read_split(l, e, reg.data())
+                                         : pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e],
+                                                      l.region_bytes[(size_t) e], reg.data());
+                if (!ok_read) {
+                    broken = true;
+                    why = "reading layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
+                    break;
+                }
+                repack(l, e, reg.data(), stage.data());
+                for (int m = 0; m < l.nm && !broken; ++m) {
+                    const Layer& x = member(l, m);
+                    const Dev& dv = devs[(size_t) x.dev];
+                    if (l.nm > 1) blob_to_half(l, stage.data(), m, half.data());
+                    if (cudaSetDevice(dv.id) != cudaSuccess ||
+                        cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), l.nm > 1 ? half.data() : stage.data(),
+                                   unit(x), cudaMemcpyHostToDevice) != cudaSuccess) {
+                        broken = true;
+                        why = "copying layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
+                    }
+                }
+                if (broken) break;
+            }
+        } else {
+            for (size_t b = 0; b < jobs.size() && !broken; b += kBackBatch) {
+                const size_t be = std::min(jobs.size(), b + kBackBatch);
+                for (size_t di = 0; di < devs.size() && !broken; ++di) {
+                    const Dev& dv = devs[di];
+                    bool set = false;
+                    for (size_t i = b; i < be && !broken; ++i) {
+                        const Layer& l = L[(size_t) jobs[i].first];
+                        const int e = jobs[i].second;
+                        for (int m = 0; m < l.nm && !broken; ++m) {
+                            const Layer& x = member(l, m);
+                            if (x.dev != (int) di) continue;
+                            if (!set) {
+                                if (cudaSetDevice(dv.id) != cudaSuccess) {
+                                    broken = true;
+                                    why = "cudaSetDevice failed on CUDA" + std::to_string(dv.id);
+                                    break;
+                                }
+                                set = true;
+                            }
+                            std::string e2;
+                            if (!stream_expert(l, m, e, sat(l, x, l.slot[(size_t) e], unit(x)), dv.st, e2)) {
+                                broken = true;
+                                why = e2.empty() ? "a copy into its slot failed" : e2;
+                            }
+                        }
+                    }
+                }
+            }
+            for (const Dev& dv : devs)
+                if (cudaSetDevice(dv.id) != cudaSuccess || cudaStreamSynchronize(dv.st) != cudaSuccess) broken = true;
+        }
+        if (broken) {
+            lend_broken = true;
+            err = why.empty() ? std::string(kLendBroken) : why;
+            return false;
+        }
+        return true;
+    }
+
+    bool dyn_kv_set_floor(const std::vector<size_t>& new_floors, std::string& err) {
+        for (const Dev& d : devs)
+            if (cudaSetDevice(d.id) != cudaSuccess || cudaStreamSynchronize(d.st) != cudaSuccess) {
+                lend_broken = true;
+                err = kLendBroken;
+                return false;
+            }
+        std::vector<int> target_pv(L.size(), 0);
+        bool any_shrink = false, any_grow = false;
+        for (size_t il = 0; il < L.size(); ++il) {
+            const Layer& l = L[il];
+            if (l.mtp || l.n_main >= l.n_slots || l.n_cls > 1) {
+                target_pv[il] = l.n_slots;
+                continue;
+            }
+            int np = l.n_slots;
+            for (int m = 0; m < l.nm; ++m) {
+                const Layer& x = member(l, m);
+                const Dev& d = devs[(size_t) x.dev];
+                if (d.tail == nullptr) continue;
+                const int keep = tail_keep((size_t) (x.xbase - d.tail), align256(unit(x)), d.tail_step,
+                                           new_floors[(size_t) x.dev], l.n_slots - l.n_main);
+                np = std::min(np, l.n_main + keep);
+            }
+            target_pv[il] = np;
+            if (np < l.kv_pv_n) any_shrink = true;
+            if (np > l.kv_pv_n) any_grow = true;
+        }
+        if (any_shrink || any_grow) {
+            struct Unflush {
+                std::atomic<bool>& f;
+                ~Unflush() { f.store(false, std::memory_order_release); }
+            } unflush_{copy_flush};
+            const bool rc = rc_in_tail();
+            if (rc) { copy_flush.store(true, std::memory_order_release); copy_gate.poke(); }
+            cache_drain();
+            if (ln_one || ln_land || rc) rc_drain(true);
+            // cache_drain / rc_drain call tick_flush(), which launches tab_set asynchronously on non-blocking
+            // devs[di].st for di != head_dev. Sync all device streams before tab_entry() writes vram_tab on stream 0,
+            // otherwise an in-flight tab_set can overwrite tab_entry's 0ull with a stale d.tail pointer.
+            for (const Dev& d : devs)
+                if (cudaSetDevice(d.id) != cudaSuccess || cudaStreamSynchronize(d.st) != cudaSuccess) {
+                    lend_broken = true;
+                    err = kLendBroken;
+                    return false;
+                }
+        }
+        if (any_shrink) {
+            for (size_t il = 0; il < L.size(); ++il) {
+                Layer& l = L[il];
+                const int np = target_pv[il];
+                if (np >= l.kv_pv_n) continue;
+                for (int i = 0; i < l.rc_n; ++i) {
+                    if (l.rc_base + i < np) continue;
+                    const int old = l.rc_exp[(size_t) i];
+                    if (old >= 0 && l.slot[(size_t) old] == l.rc_base + i) {
+                        l.slot[(size_t) old] = -1;
+                        dyn_kv_set_host(l, old);
+                        if (!tab_entry(l, old)) {
+                            lend_broken = true;
+                            err = kLendBroken;
+                            return false;
+                        }
+                    }
+                    l.rc_exp[(size_t) i] = -1;
+                    l.rc_fill[(size_t) i] = -1;
+                    l.rc_land[(size_t) i] = -1;
+                }
+                if (l.kv_held_mask.size() != (size_t) l.n_exp) l.kv_held_mask.assign((size_t) l.n_exp, 0);
+                for (int e = 0; e < l.n_exp; ++e) {
+                    const int sl = l.slot[(size_t) e];
+                    if (sl < np) continue;
+                    l.kv_held.push_back({e, sl});
+                    l.kv_held_mask[(size_t) e] = 1;
+                    l.slot[(size_t) e] = -1;
+                    dyn_kv_set_host(l, e);
+                    --l.n_vram;
+                    if (!tab_entry(l, e)) {
+                        lend_broken = true;
+                        err = kLendBroken;
+                        return false;
+                    }
+                }
+                l.kv_pv_n = np;
+                l.pv_n = std::min(l.pv_n, np);
+            }
+        }
+        if (any_grow) {
+            std::vector<std::pair<int, int>> jobs;
+            struct Restored { int il, e, sl; };
+            std::vector<Restored> restored;
+            for (size_t il = 0; il < L.size(); ++il) {
+                Layer& l = L[il];
+                const int np = target_pv[il];
+                if (np <= l.kv_pv_n) continue;
+                l.kv_pv_n = np;
+                l.pv_n = std::min(l.n_slots, np);
+                for (size_t k = 0; k < l.kv_held.size();) {
+                    if (l.kv_held[k].slot < np) {
+                        const Layer::KvHeld h = l.kv_held[k];
+                        l.slot[(size_t) h.e] = h.slot;
+                        jobs.push_back({l.il, h.e});
+                        restored.push_back({l.il, h.e, h.slot});
+                        l.kv_held.erase(l.kv_held.begin() + (long) k);
+                    } else
+                        ++k;
+                }
+            }
+            if (!dyn_kv_restore_jobs(jobs, err)) return false;
+            for (const Restored& r : restored) {
+                Layer& l = L[(size_t) r.il];
+                l.host[(size_t) r.e] = nullptr;
+                if ((size_t) r.e < l.kv_held_mask.size()) l.kv_held_mask[(size_t) r.e] = 0;
+                ++l.n_vram;
+                if (l.nm == 1) set_vm(l, r.e, r.sl);
+                if (!tab_entry(l, r.e)) {
+                    lend_broken = true;
+                    err = kLendBroken;
+                    return false;
+                }
+            }
+        }
+        for (size_t di = 0; di < devs.size(); ++di) {
+            devs[di].kv_tail_floor = new_floors[di];
+            devs[di].dyn_kv_used = devs[di].tail_bytes >= new_floors[di] ? devs[di].tail_bytes - new_floors[di] : 0;
+        }
+        return true;
+    }
+
+    void dyn_kv_assign_ptrs(int s) {
+        SeqState& q = sqs[(size_t) s];
+        for (size_t di = 0; di < devs.size(); ++di) {
+            size_t off = q.kv_off[di];
+            const Dev& d = devs[di];
+            for (size_t j = 0; j < srcs.size(); ++j) {
+                const Src& sr = srcs[j];
+                const int64_t rows = (q.kv_cap + std::max(1, sr.ratio) - 1) / std::max(1, sr.ratio) + 1;
+                if (src_has_ckv(j, di)) {
+                    q.ckv[j][di] = d.tail + off;
+                    off += align256((size_t) rows * ckv_rb());
+                } else
+                    q.ckv[j][di] = nullptr;
+                if (src_has_ik(j, di)) {
+                    q.ik[j][di] = d.tail + off;
+                    off += align256((size_t) rows * ik_rb());
+                } else
+                    q.ik[j][di] = nullptr;
+            }
+        }
+        if (sq_bound == s) seq_point(s);
+    }
+
+    bool dyn_kv_d2d_move_up(int di, size_t dst_off, size_t src_off, size_t len, std::string& err) {
+        if (len == 0 || dst_off <= src_off) return true;
+        Dev& d = devs[(size_t) di];
+        if (cudaSetDevice(d.id) != cudaSuccess) {
+            err = "cudaSetDevice failed on CUDA" + std::to_string(d.id);
+            return false;
+        }
+        bool ok = true;
+        dyn_kv_move_up_strips(dst_off, src_off, len, [&](size_t dst, size_t src, size_t bytes) {
+            if (ok && cudaMemcpyAsync(d.tail + dst, d.tail + src, bytes, cudaMemcpyDeviceToDevice, d.st) != cudaSuccess) {
+                ok = false;
+                err = std::string("dyn-kv move D2D on CUDA") + std::to_string(d.id) + ": " +
+                      cudaGetErrorString(cudaGetLastError());
+            }
+        });
+        return ok;
+    }
+
+    bool ensure_seq_kv(int s, int64_t min_tokens, std::string& err) {
+        if (!dyn_kv || sqs.empty() || s <= 0 || s >= (int) sqs.size()) return true;
+        if (lend_broken) {
+            err = kLendBroken;
+            return false;
+        }
+        SeqState& q = sqs[(size_t) s];
+        const int64_t target_cap = dyn_kv_tier_for(min_tokens);
+        if (q.kv_live && q.kv_cap >= target_cap) return true;
+        if (lend_held.load(std::memory_order_relaxed) && !borrow_end()) {
+            err = kLendBroken;
+            return false;
+        }
+        if (lent || lend_held.load(std::memory_order_relaxed)) {
+            err = "DS4_DYN_KV: cannot acquire/grow KV while prompt borrow is active";
+            return false;
+        }
+
+        const double t0 = now_ms();
+        std::vector<size_t> new_sz(devs.size(), 0);
+        for (size_t di = 0; di < devs.size(); ++di) new_sz[di] = dyn_kv_bytes((int) di, target_cap);
+
+        if (!q.kv_live) {
+            std::vector<size_t> floors(devs.size(), 0);
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (new_sz[di] > devs[di].kv_tail_floor) {
+                    err = "DS4_DYN_KV: insufficient tail VRAM on CUDA" + std::to_string(devs[di].id) +
+                          " for seq " + std::to_string(s) + " (" + std::to_string(new_sz[di] >> 20) + " MiB needed, " +
+                          std::to_string(devs[di].kv_tail_floor >> 20) + " MiB free)";
+                    return false;
+                }
+                floors[di] = devs[di].kv_tail_floor - new_sz[di];
+            }
+            if (!dyn_kv_set_floor(floors, err)) return false;
+            q.kv_live = true;
+            q.kv_cap = target_cap;
+            for (size_t di = 0; di < devs.size(); ++di) {
+                q.kv_off[di] = floors[di];
+                q.kv_sz[di] = new_sz[di];
+                if (new_sz[di] > 0) {
+                    if (cudaSetDevice(devs[di].id) != cudaSuccess ||
+                        cudaMemsetAsync(devs[di].tail + q.kv_off[di], 0, new_sz[di], devs[di].st) != cudaSuccess) {
+                        lend_broken = true;
+                        err = kLendBroken;
+                        return false;
+                    }
+                }
+            }
+            for (const Dev& d : devs) {
+                if (cudaSetDevice(d.id) != cudaSuccess || cudaStreamSynchronize(d.st) != cudaSuccess) {
+                    lend_broken = true;
+                    err = kLendBroken;
+                    return false;
+                }
+            }
+            dyn_kv_order.push_back(s);
+            dyn_kv_assign_ptrs(s);
+            size_t total_b = 0;
+            for (size_t b : new_sz) total_b += b;
+            std::fprintf(stderr, "ds4: dyn-kv: seq %d acquire %lldK (%.2f GB in %.0f ms)\n",
+                         s, (long long) (target_cap >> 10), total_b / 1e9, now_ms() - t0);
+            return true;
+        }
+
+        // Grow live block q from q.kv_cap -> target_cap. Validate capacity across all GPUs before any mutation.
+        for (size_t di = 0; di < devs.size(); ++di) {
+            const size_t avail = devs[di].kv_tail_floor + q.kv_sz[di];
+            if (new_sz[di] > avail) {
+                err = "DS4_DYN_KV: insufficient tail VRAM on CUDA" + std::to_string(devs[di].id) + " to grow seq " +
+                      std::to_string(s) + " (" + std::to_string(new_sz[di] >> 20) + " MiB needed, " +
+                      std::to_string(avail >> 20) + " MiB avail)";
+                return false;
+            }
+        }
+        auto it = std::find(dyn_kv_order.begin(), dyn_kv_order.end(), s);
+        if (it == dyn_kv_order.end()) {
+            err = "DS4_DYN_KV: internal error (live seq missing from dyn_kv_order)";
+            return false;
+        }
+        const int64_t old_cap = q.kv_cap;
+        const int64_t live_pos = seq_pos(s);
+        for (const Dev& d : devs) {
+            if (cudaSetDevice(d.id) != cudaSuccess || cudaStreamSynchronize(d.st) != cudaSuccess) {
+                lend_broken = true;
+                err = kLendBroken;
+                return false;
+            }
+        }
+        bool can_fast = true;
+        for (size_t di = 0; di < devs.size(); ++di)
+            if (new_sz[di] > devs[di].kv_tail_floor) can_fast = false;
+
+        auto copy_live_into = [&](int di, size_t dst_base) -> bool {
+            if (new_sz[(size_t) di] == 0) return true;
+            Dev& d = devs[(size_t) di];
+            if (cudaSetDevice(d.id) != cudaSuccess) return false;
+            if (cudaMemsetAsync(d.tail + dst_base, 0, new_sz[(size_t) di], d.st) != cudaSuccess) return false;
+            size_t src_off = q.kv_off[(size_t) di], dst_off = dst_base;
+            for (size_t j = 0; j < srcs.size(); ++j) {
+                const Src& sr = srcs[j];
+                const int64_t R = std::max(1, sr.ratio);
+                const int64_t old_rows = (old_cap + R - 1) / R + 1;
+                const int64_t new_rows = (target_cap + R - 1) / R + 1;
+                const int64_t live_rows = std::min<int64_t>(old_rows, (live_pos + R - 1) / R + 1);
+                if (src_has_ckv(j, (size_t) di)) {
+                    const size_t cb = (size_t) live_rows * ckv_rb();
+                    if (cb > 0 && cudaMemcpyAsync(d.tail + dst_off, d.tail + src_off, cb,
+                                                  cudaMemcpyDeviceToDevice, d.st) != cudaSuccess)
+                        return false;
+                    src_off += align256((size_t) old_rows * ckv_rb());
+                    dst_off += align256((size_t) new_rows * ckv_rb());
+                }
+                if (src_has_ik(j, (size_t) di)) {
+                    const size_t ib = (size_t) live_rows * ik_rb();
+                    if (ib > 0 && cudaMemcpyAsync(d.tail + dst_off, d.tail + src_off, ib,
+                                                  cudaMemcpyDeviceToDevice, d.st) != cudaSuccess)
+                        return false;
+                    src_off += align256((size_t) old_rows * ik_rb());
+                    dst_off += align256((size_t) new_rows * ik_rb());
+                }
+            }
+            return true;
+        };
+
+        const std::vector<size_t> old_sz = q.kv_sz;
+        const std::vector<size_t> old_off = q.kv_off;
+
+        if (can_fast) {
+            std::vector<size_t> tmp_floors(devs.size(), 0);
+            for (size_t di = 0; di < devs.size(); ++di) tmp_floors[di] = devs[di].kv_tail_floor - new_sz[di];
+            if (!dyn_kv_set_floor(tmp_floors, err)) return false;
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (!copy_live_into((int) di, tmp_floors[di])) {
+                    lend_broken = true;
+                    err = "DS4_DYN_KV: D2D copy during grow failed on CUDA" + std::to_string(devs[di].id);
+                    return false;
+                }
+                const size_t below_len = old_off[di] - tmp_floors[di];
+                if (!dyn_kv_d2d_move_up((int) di, tmp_floors[di] + old_sz[di], tmp_floors[di], below_len, err)) {
+                    lend_broken = true;
+                    return false;
+                }
+            }
+            for (const Dev& d : devs) {
+                if (cudaSetDevice(d.id) != cudaSuccess || cudaStreamSynchronize(d.st) != cudaSuccess) {
+                    lend_broken = true;
+                    err = kLendBroken;
+                    return false;
+                }
+            }
+        } else {
+            // Host fallback: copy s's live rows D2H (no VRAM mutation yet), then compact below s upward, lower floor, H2D back.
+            struct HostSrc {
+                std::vector<uint8_t> ckv, ik;
+            };
+            std::vector<std::vector<HostSrc>> saved(devs.size(), std::vector<HostSrc>(srcs.size()));
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (old_sz[di] == 0) continue;
+                const Dev& d = devs[di];
+                if (cudaSetDevice(d.id) != cudaSuccess) {
+                    err = "DS4_DYN_KV: cudaSetDevice failed before D2H grow";
+                    return false;
+                }
+                size_t src_off = old_off[di];
+                for (size_t j = 0; j < srcs.size(); ++j) {
+                    const Src& sr = srcs[j];
+                    const int64_t R = std::max(1, sr.ratio);
+                    const int64_t old_rows = (old_cap + R - 1) / R + 1;
+                    const int64_t live_rows = std::min<int64_t>(old_rows, (live_pos + R - 1) / R + 1);
+                    if (src_has_ckv(j, di)) {
+                        const size_t cb = (size_t) live_rows * ckv_rb();
+                        saved[di][j].ckv.resize(cb);
+                        if (cb > 0 && cudaMemcpy(saved[di][j].ckv.data(), d.tail + src_off, cb,
+                                                 cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            err = "DS4_DYN_KV: D2H copy during grow failed";
+                            return false;
+                        }
+                        src_off += align256((size_t) old_rows * ckv_rb());
+                    }
+                    if (src_has_ik(j, di)) {
+                        const size_t ib = (size_t) live_rows * ik_rb();
+                        saved[di][j].ik.resize(ib);
+                        if (ib > 0 && cudaMemcpy(saved[di][j].ik.data(), d.tail + src_off, ib,
+                                                 cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            err = "DS4_DYN_KV: D2H copy during grow failed";
+                            return false;
+                        }
+                        src_off += align256((size_t) old_rows * ik_rb());
+                    }
+                }
+            }
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (old_sz[di] == 0) continue;
+                const size_t below_len = old_off[di] - devs[di].kv_tail_floor;
+                if (!dyn_kv_d2d_move_up((int) di, devs[di].kv_tail_floor + old_sz[di], devs[di].kv_tail_floor,
+                                        below_len, err)) {
+                    lend_broken = true;
+                    return false;
+                }
+            }
+            for (const Dev& d : devs) {
+                if (cudaSetDevice(d.id) != cudaSuccess || cudaStreamSynchronize(d.st) != cudaSuccess) {
+                    lend_broken = true;
+                    err = kLendBroken;
+                    return false;
+                }
+            }
+            std::vector<size_t> tight(devs.size(), 0);
+            for (size_t di = 0; di < devs.size(); ++di) tight[di] = devs[di].kv_tail_floor + old_sz[di] - new_sz[di];
+            if (!dyn_kv_set_floor(tight, err)) {
+                lend_broken = true;
+                return false;
+            }
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (new_sz[di] == 0) continue;
+                const Dev& d = devs[di];
+                if (cudaSetDevice(d.id) != cudaSuccess ||
+                    cudaMemsetAsync(d.tail + tight[di], 0, new_sz[di], d.st) != cudaSuccess) {
+                    lend_broken = true;
+                    err = "DS4_DYN_KV: memset during grow failed";
+                    return false;
+                }
+                size_t dst_off = tight[di];
+                for (size_t j = 0; j < srcs.size(); ++j) {
+                    const Src& sr = srcs[j];
+                    const int64_t R = std::max(1, sr.ratio);
+                    const int64_t new_rows = (target_cap + R - 1) / R + 1;
+                    if (src_has_ckv(j, di)) {
+                        const size_t cb = saved[di][j].ckv.size();
+                        if (cb > 0 && cudaMemcpyAsync(d.tail + dst_off, saved[di][j].ckv.data(), cb,
+                                                      cudaMemcpyHostToDevice, d.st) != cudaSuccess) {
+                            lend_broken = true;
+                            err = "DS4_DYN_KV: H2D copy during grow failed";
+                            return false;
+                        }
+                        dst_off += align256((size_t) new_rows * ckv_rb());
+                    }
+                    if (src_has_ik(j, di)) {
+                        const size_t ib = saved[di][j].ik.size();
+                        if (ib > 0 && cudaMemcpyAsync(d.tail + dst_off, saved[di][j].ik.data(), ib,
+                                                      cudaMemcpyHostToDevice, d.st) != cudaSuccess) {
+                            lend_broken = true;
+                            err = "DS4_DYN_KV: H2D copy during grow failed";
+                            return false;
+                        }
+                        dst_off += align256((size_t) new_rows * ik_rb());
+                    }
+                }
+            }
+            for (const Dev& d : devs) {
+                if (cudaSetDevice(d.id) != cudaSuccess || cudaStreamSynchronize(d.st) != cudaSuccess) {
+                    lend_broken = true;
+                    err = kLendBroken;
+                    return false;
+                }
+            }
+        }
+
+        // Reorder s to the bottom of dyn_kv_order and update all offsets tightly from tail_bytes.
+        dyn_kv_order.erase(it);
+        dyn_kv_order.push_back(s);
+        q.kv_cap = target_cap;
+        q.kv_sz = new_sz;
+        std::vector<size_t> tight_floors(devs.size(), 0);
+        for (size_t di = 0; di < devs.size(); ++di) tight_floors[di] = devs[di].tail_bytes;
+        for (int k : dyn_kv_order) {
+            SeqState& qk = sqs[(size_t) k];
+            for (size_t di = 0; di < devs.size(); ++di) {
+                tight_floors[di] -= qk.kv_sz[di];
+                qk.kv_off[di] = tight_floors[di];
+            }
+        }
+        for (int k : dyn_kv_order) dyn_kv_assign_ptrs(k);
+        if (can_fast && !dyn_kv_set_floor(tight_floors, err)) {
+            lend_broken = true;
+            return false;
+        }
+
+        size_t total_new = 0;
+        for (size_t b : new_sz) total_new += b;
+        std::fprintf(stderr, "ds4: dyn-kv: seq %d grow %lldK -> %lldK (%.2f GB in %.0f ms)\n",
+                     s, (long long) (old_cap >> 10), (long long) (target_cap >> 10), total_new / 1e9, now_ms() - t0);
+        return true;
+    }
+
+    void release_seq_kv(int s) {
+        if (!dyn_kv || sqs.empty() || s <= 0 || s >= (int) sqs.size()) return;
+        SeqState& q = sqs[(size_t) s];
+        if (!q.kv_live) return;
+        if (lent || lend_held.load(std::memory_order_relaxed)) (void) borrow_end();
+        const double t0 = now_ms();
+        const int64_t old_cap = q.kv_cap;
+        for (const Dev& d : devs) {
+            cudaSetDevice(d.id);
+            (void) cudaStreamSynchronize(d.st);
+        }
+        auto it = std::find(dyn_kv_order.begin(), dyn_kv_order.end(), s);
+        if (it != dyn_kv_order.end()) {
+            std::string err;
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (q.kv_sz[di] == 0) continue;
+                const size_t below_len = q.kv_off[di] - devs[di].kv_tail_floor;
+                if (below_len > 0 && !dyn_kv_d2d_move_up((int) di, devs[di].kv_tail_floor + q.kv_sz[di],
+                                                          devs[di].kv_tail_floor, below_len, err)) {
+                    std::fprintf(stderr, "ds4: dyn-kv: release move failed (%s)\n", err.c_str());
+                    lend_broken = true;
+                    return;
+                }
+            }
+            for (const Dev& d : devs) {
+                cudaSetDevice(d.id);
+                (void) cudaStreamSynchronize(d.st);
+            }
+            dyn_kv_order.erase(it);
+        }
+        q.kv_live = false;
+        q.kv_cap = 0;
+        q.kv_off.assign(devs.size(), 0);
+        q.kv_sz.assign(devs.size(), 0);
+        for (size_t j = 0; j < srcs.size(); ++j)
+            for (size_t di = 0; di < devs.size(); ++di) q.ckv[j][di] = q.ik[j][di] = nullptr;
+        if (sq_bound == s) seq_point(s);
+
+        std::vector<size_t> tight_floors(devs.size(), 0);
+        for (size_t di = 0; di < devs.size(); ++di) tight_floors[di] = devs[di].tail_bytes;
+        for (int k : dyn_kv_order) {
+            SeqState& qk = sqs[(size_t) k];
+            for (size_t di = 0; di < devs.size(); ++di) {
+                tight_floors[di] -= qk.kv_sz[di];
+                qk.kv_off[di] = tight_floors[di];
+            }
+        }
+        for (int k : dyn_kv_order) dyn_kv_assign_ptrs(k);
+
+        size_t before_held = 0;
+        for (const Layer& l : L) before_held += l.kv_held.size();
+        std::string rerr;
+        if (!dyn_kv_set_floor(tight_floors, rerr)) {
+            std::fprintf(stderr, "ds4: dyn-kv: restore after release failed (%s)\n", rerr.c_str());
+            return;
+        }
+        size_t after_held = 0;
+        for (const Layer& l : L) after_held += l.kv_held.size();
+        std::fprintf(stderr, "ds4: dyn-kv: seq %d release %lldK (restored %zu static experts in %.0f ms)\n",
+                     s, (long long) (old_cap >> 10), before_held - after_held, now_ms() - t0);
     }
     int seq_count() const { return sqs.empty() ? 1 : (int) sqs.size(); }
     // the bound conversation's host state into its SeqState (park) and back (unpark)
@@ -11060,6 +11828,7 @@ struct Model::Impl {
             err = "the conversation's position is not this prompt's";
             return false;
         }
+        if (!sqs.empty() && !ensure_seq_kv(sq_bound, n_pos + 64, err)) return false;
         std::vector<int32_t> toks_in((size_t) n);
         std::memcpy(toks_in.data(), data + off, (size_t) n * 4);
         off += (size_t) n * 4;
@@ -11447,7 +12216,7 @@ struct Model::Impl {
     // `need` bytes out of the VRAM set until borrow_end reads their experts back
     bool lend_tail(size_t need, uint8_t*& p) {
         Dev& d = devs[0];
-        if (lent || d.tail == nullptr || need + 256 > d.tail_bytes) return false;
+        if (lent || d.tail == nullptr || need + 256 > d.kv_tail_floor) return false;
         const bool x3 = !chunks.empty() && chunks[0] != nullptr && chunks[0]->x3_lend;
         struct Unflush {
             std::atomic<bool>& f;
@@ -11457,12 +12226,12 @@ struct Model::Impl {
         if (x3 || rc) { copy_flush.store(true, std::memory_order_release); copy_gate.poke(); }
         cache_drain();
         if (ln_one || ln_land || x3 || rc) rc_drain(x3 || rc);
-        const size_t b0 = (d.tail_bytes - need) & ~(size_t) 255;
+        const size_t b0 = (d.kv_tail_floor - need) & ~(size_t) 255;
         for (Layer& l : L) {
             if (l.dev != 0 || l.mtp || l.n_main >= l.n_slots) continue;
             const size_t off = (size_t) (l.xbase - d.tail), u = align256(unit(l));
             int keep = 0;   // (the slots wholly before the room)
-            while (l.n_main + keep < l.n_slots && off + (size_t) keep * d.tail_step + u <= b0) ++keep;
+            while (l.n_main + keep < l.kv_pv_n && off + (size_t) keep * d.tail_step + u <= b0) ++keep;
             l.pv_n = l.n_main + keep;
         }
         lent = true;
@@ -12919,7 +13688,8 @@ struct Model::Impl {
         std::vector<std::vector<unsigned long long>>& upd = tick_upd;
         std::vector<RcJob>& jobs = tick_jobs;
         for (Layer& l : L) {
-            if (l.rc_n == 0) continue;
+            const int rcl = rc_live(l);
+            if (rcl == 0) continue;
             const int nm = l.nm;
             auto set_tab = [&](int e, int i) {   // (i < 0: out of VRAM)
                 for (int m = 0; m < nm; ++m) {
@@ -12932,7 +13702,7 @@ struct Model::Impl {
                     }
                 }
             };
-            for (int i = 0; i < l.rc_n; ++i) {   // the window's landings (rc_land): the slot's old expert out, the new in
+            for (int i = 0; i < rcl; ++i) {   // the window's landings (rc_land): the slot's old expert out, the new in
                 const int e = l.rc_land[(size_t) i];
                 if (e < 0) continue;
                 l.rc_land[(size_t) i] = -1;
@@ -12965,11 +13735,11 @@ struct Model::Impl {
                                  ok ? "matches the model file" : "MISMATCH");
                 }
             }
-            for (int i = 0; i < l.rc_n; ++i) {   // the fills done: mapped (unless a swap took the expert in meanwhile)
+            for (int i = 0; i < rcl; ++i) {   // the fills done: mapped (unless a swap took the expert in meanwhile)
                 const int e = l.rc_fill[(size_t) i];
                 if (e < 0 || rc_done[(size_t) (l.rc_off + i)].load(std::memory_order_acquire) != l.rc_gen[(size_t) i]) continue;
                 l.rc_fill[(size_t) i] = -1;
-                if (l.slot[(size_t) e] >= 0) continue;
+                if (l.slot[(size_t) e] >= 0 || kv_held_ex(l, e)) continue;
                 l.slot[(size_t) e] = l.rc_base + i;
                 l.rc_exp[(size_t) i] = e;
                 l.rc_stamp[(size_t) i] = now;
@@ -13022,18 +13792,18 @@ struct Model::Impl {
             const bool fills = start_fills && !lend_held.load(std::memory_order_relaxed);
             for (size_t h = l.cpu_hits.size(); fills && h-- > 0 && started < recent_fills;) {
                 const int e = l.cpu_hits[h];
-                if (e < 0 || e >= l.n_exp || l.slot[(size_t) e] >= 0 || e == l.sw_in) continue;
+                if (e < 0 || e >= l.n_exp || l.slot[(size_t) e] >= 0 || e == l.sw_in || kv_held_ex(l, e)) continue;
                 int uses = 0;
                 for (const std::vector<int>& hv : l.rc_hist) uses += std::binary_search(hv.begin(), hv.end(), e) ? 1 : 0;
                 if (uses < recent_need) continue;
                 bool filling = false;
-                for (int i = 0; i < l.rc_n; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
+                for (int i = 0; i < rcl; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
                 if (filling) continue;
                 int v = -1;   // an empty slot, else the least recently used one not filling
-                for (int i = 0; i < l.rc_n && v < 0; ++i)
+                for (int i = 0; i < rcl && v < 0; ++i)
                     if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 && l.rc_exp[(size_t) i] < 0) v = i;
                 if (v < 0)
-                    for (int i = 0; i < l.rc_n; ++i)
+                    for (int i = 0; i < rcl; ++i)
                         if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 &&
                             (v < 0 || l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v]))
                             v = i;
@@ -13087,8 +13857,27 @@ struct Model::Impl {
         for (const auto& u : tick_upd) any = any || !u.empty();
         if (!any || !tab_bufs()) return;
         for (size_t di = 0; di < devs.size(); ++di) {
-            const std::vector<unsigned long long>& u = tick_upd[di];
+            std::vector<unsigned long long>& u = tick_upd[di];
             if (u.empty() && jobs.empty()) continue;
+            // tab_set_kernel runs threads in parallel with no write order guarantee; when the same table slot is updated
+            // twice in one tick (e.g. a fill completes and is evicted in the same rc_tick), keep only the last value.
+            if (u.size() > 2) {
+                const size_t np = u.size() / 2;
+                std::vector<size_t> ord(np);
+                for (size_t i = 0; i < np; ++i) ord[i] = i;
+                std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+                    const unsigned long long aa = u[2 * a], ab = u[2 * b];
+                    return aa != ab ? aa < ab : a < b;
+                });
+                std::vector<unsigned long long> dedup;
+                dedup.reserve(u.size());
+                for (size_t i = 0; i < np; ++i) {
+                    if (i + 1 < np && u[2 * ord[i]] == u[2 * ord[i + 1]]) continue;
+                    dedup.push_back(u[2 * ord[i]]);
+                    dedup.push_back(u[2 * ord[i] + 1]);
+                }
+                u.swap(dedup);
+            }
             cudaSetDevice(devs[di].id);
             // (every pair, kRcUpd a launch: MAYA_MIXED_HELPER's lead writes each change into its decode table too, so a
             //  tick can hold more pairs than one launch takes - the rest were dropped, the tables left stale)
@@ -13429,21 +14218,24 @@ struct Model::Impl {
             if (l.cpu_hits.empty()) continue;
             std::vector<int> hits;
             hits.swap(l.cpu_hits);
+            const int rcl = rc_live(l);
+            const int kvlim = l.kv_pv_n > 0 ? l.kv_pv_n : l.n_slots;
             int best = -1, vin = -1;
             for (int e : hits) {
                 bool filling = false;   // (a recent slot's fill brings it: the swaps leave it be)
-                for (int i = 0; i < l.rc_n; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
+                for (int i = 0; i < rcl; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
                 // (never one of the helper's either: its picks are its own, in one place - the sync path's hits can
                 //  name them)
                 if (!filling && l.slot[(size_t) e] < 0 && !helper_owned(l, e) && !(l.hr_n > 0 && hr_filling(l, e)) &&
-                    (best < 0 || l.heat[(size_t) e] > l.heat[(size_t) best]))
+                    !kv_held_ex(l, e) && (best < 0 || l.heat[(size_t) e] > l.heat[(size_t) best]))
                     best = e;
             }
-            if (best >= 0 && l.spare_vram >= 0 && !l.swap_pending && sw_inflight < c_inflight) {   // VRAM: the hottest in
+            const int splim = (dyn_kv && !l.mtp) ? std::min(l.n_main, kvlim) : kvlim;
+            if (best >= 0 && l.spare_vram >= 0 && l.spare_vram < splim && !l.swap_pending && sw_inflight < c_inflight) {   // VRAM: the hottest in
                 int cold = -1;   // (of the layer's own slots: a recent slot's expert stays)
                 for (int e = 0; e < l.n_exp; ++e) {
                     const int sl = l.slot[(size_t) e];
-                    if (sl >= 0 && !(l.rc_n > 0 && sl >= l.rc_base && sl < l.rc_base + l.rc_n) &&
+                    if (sl >= 0 && sl < splim && !(l.rc_n > 0 && sl >= l.rc_base && sl < l.rc_base + l.rc_n) &&
                         (cold < 0 || l.heat[(size_t) e] < l.heat[(size_t) cold]))
                         cold = e;
                 }
@@ -13542,7 +14334,7 @@ struct Model::Impl {
                 const uint32_t dn = prof[o0 + (size_t) e] - prof_run0[o0 + (size_t) e];
                 if (dn == 0) continue;
                 l.heat[(size_t) e] += (float) dn;
-                if (l.slot[(size_t) e] < 0 && !held_out(l, e)) l.cpu_hits.push_back(e);
+                if (l.slot[(size_t) e] < 0 && !held_out(l, e) && !kv_held_ex(l, e)) l.cpu_hits.push_back(e);
             }
         }
     }
@@ -16716,7 +17508,8 @@ struct Model::Impl {
                                 st.ahead_cold_hit += (fl[e] >> 3) & 1;
                             }
                             picks.push_back({e, t * kPicks + i});
-                        } else if (l.rc_n > 0 && l.slot[(size_t) e] >= l.rc_base && l.slot[(size_t) e] < l.rc_base + l.rc_n)
+                        } else if (rc_live(l) > 0 && l.slot[(size_t) e] >= l.rc_base &&
+                                   l.slot[(size_t) e] < l.rc_base + rc_live(l))
                             l.rc_stamp[(size_t) (l.slot[(size_t) e] - l.rc_base)] = rc_clock.load(std::memory_order_relaxed);
                     }
                 }
@@ -17264,10 +18057,11 @@ struct Model::Impl {
     unsigned long long land_dst(Layer& l, int e, int q, unsigned seq, const int (*ids)[kPicks], int T) {
         // A pending swap already owns this expert's destination. Landing it too would leave two owners and
         // publish two different vram_tab[e] values in one unordered tab_set batch.
-        if (!ln_land || l.rc_n == 0 || l.nm != 1 || e == l.sw_in) return 0ull;
+        const int rcl = rc_live(l);
+        if (!ln_land || rcl == 0 || l.nm != 1 || e == l.sw_in || kv_held_ex(l, e)) return 0ull;
         if (lend_held.load(std::memory_order_relaxed)) return 0ull;   // (a prompt's room kept: its recent slots too)
         int v = -1;
-        for (int i = 0; i < l.rc_n; ++i) {
+        for (int i = 0; i < rcl; ++i) {
             if (l.rc_fill[(size_t) i] >= 0 || l.rc_land[(size_t) i] >= 0) continue;
             const int old = l.rc_exp[(size_t) i];
             bool used = false;
@@ -18000,11 +18794,38 @@ struct Model::Impl {
                      n_bad ? " - a copy FAILED" : "");
     }
 
-    // a GGUF's matrices (BF16 / MXFP4) to its own kernels, EXL3 ones to x3's
+    // a GGUF's matrices (BF16 / MXFP4) to its own kernels, EXL3 ones to x3's; a mixed batch is split by format
     static bool mv_any(const x3::MvJob* j, int n, cudaStream_t s, const gg::PreQ8* pre = nullptr) {
-        bool g = false;
-        for (int i = 0; i < n; ++i) g = g || j[i].m->fmt != 0;
-        return g ? (pre != nullptr ? gg::mv(j, n, s, pre) : gg::mv(j, n, s)) : x3::mv(j, n, s);
+        if (n <= 0) return false;
+        bool any_x = false, any_g = false;
+        for (int i = 0; i < n; ++i) {
+            if (j[i].m->fmt == 0) any_x = true;
+            else any_g = true;
+        }
+        if (n <= x3::kMaxMvJobs) {
+            if (!any_g) return x3::mv(j, n, s);
+            if (!any_x) return pre != nullptr ? gg::mv(j, n, s, pre) : gg::mv(j, n, s);
+        }
+        x3::MvJob jx[x3::kMaxMvJobs], jg[x3::kMaxMvJobs];
+        int nx = 0, ng = 0;
+        for (int i = 0; i < n; ++i) {
+            if (j[i].m->fmt == 0) {
+                jx[nx++] = j[i];
+                if (nx == x3::kMaxMvJobs) {
+                    if (!x3::mv(jx, nx, s)) return false;
+                    nx = 0;
+                }
+            } else {
+                jg[ng++] = j[i];
+                if (ng == x3::kMaxMvJobs) {
+                    if (!(pre != nullptr ? gg::mv(jg, ng, s, pre) : gg::mv(jg, ng, s))) return false;
+                    ng = 0;
+                }
+            }
+        }
+        if (nx > 0 && !x3::mv(jx, nx, s)) return false;
+        if (ng > 0 && !(pre != nullptr ? gg::mv(jg, ng, s, pre) : gg::mv(jg, ng, s))) return false;
+        return true;
     }
     bool mv(Dev& d, std::initializer_list<x3::MvJob> jobs, std::string& err) {
         x3::MvJob j[x3::kMaxMvJobs];
@@ -21194,7 +22015,7 @@ struct Model::Impl {
             if (l.dev != di || l.mtp || l.n_main >= l.n_slots || l.nm != 1 || l.lay.fmt != gg::kFmtMXFP4) continue;
             const size_t off = (size_t) (l.xbase - d.tail), u = align256(unit(l));
             int keep = 0;   // (as borrow_begin: the slots wholly before the buffers)
-            while (l.n_main + keep < l.n_slots && off + (size_t) keep * d.tail_step + u <= b0) ++keep;
+            while (l.n_main + keep < l.kv_pv_n && off + (size_t) keep * d.tail_step + u <= b0) ++keep;
             const int pv = l.n_main + keep;
             if (l.lent_copy.empty()) l.lent_copy.assign((size_t) l.n_exp, -1);
             for (int e = 0; e < l.n_exp; ++e) {
@@ -21257,9 +22078,9 @@ struct Model::Impl {
             const Dev& d = devs[di];
             const size_t need = lay_chunk(*chunks[di], C, nullptr, 2);
             // (the flow streams the lent slots' experts; an EXL3 lender's are the cache's, which the streams copy from RAM)
-            if (d.tail == nullptr || (!chunks[di]->flow && !chunks[di]->x3_lend) || need + 256 > d.tail_bytes) {
+            if (d.tail == nullptr || (!chunks[di]->flow && !chunks[di]->x3_lend) || need + 256 > d.kv_tail_floor) {
                 err = "the prompt path's room on CUDA" + std::to_string(d.id) + ": " + std::to_string(need >> 20) +
-                      " MiB for chunks of " + std::to_string(C) + " tokens, " + std::to_string(d.tail_bytes >> 20) +
+                      " MiB for chunks of " + std::to_string(C) + " tokens, " + std::to_string(d.kv_tail_floor >> 20) +
                       " lent";
                 return false;
             }
@@ -21282,7 +22103,7 @@ struct Model::Impl {
                 }
             }
         if (tp)
-            for (Layer& l : L) l.pv_n = l.n_slots;
+            for (Layer& l : L) l.pv_n = l.kv_pv_n;
         ++lc_gen;
         // Issue the tail-clear memset asynchronously across all lending devices first, then sync + retry any failure.
         std::vector<size_t> b0s(chunks.size(), 0);
@@ -21292,7 +22113,7 @@ struct Model::Impl {
             Dev& d = devs[di];
             Chunk& c = *chunks[di];
             const size_t need = lay_chunk(c, C, nullptr, 2);
-            const size_t b0 = (d.tail_bytes - need) & ~(size_t) 255;
+            const size_t b0 = (d.kv_tail_floor - need) & ~(size_t) 255;
             b0s[di] = b0;
             // (DS4_LENT_RAM_GB: the experts about to be overwritten, each once: into RAM before the clear below)
             // (#884: a failed copy leaves nothing overwritten - the copies go off and the lend reads the files)
@@ -21307,7 +22128,7 @@ struct Model::Impl {
             cudaError_t e = cudaSetDevice(d.id);
             if (e == cudaSuccess)   // (DS4_TEST_LEND_FAULT=clear: the first clear fails, a test aid)
                 e = lend_fault("clear") ? cudaErrorMemoryAllocation
-                                        : cudaMemsetAsync(d.tail + b0, 0, d.tail_bytes - b0, d.st);
+                                        : cudaMemsetAsync(d.tail + b0, 0, d.kv_tail_floor - b0, d.st);
             clr_err[di] = e;
         }
         for (size_t di = 0; di < chunks.size(); ++di) {
@@ -21336,7 +22157,7 @@ struct Model::Impl {
                         e = cudaSetDevice(d.id);
                         if (e == cudaSuccess)
                             e = lend_fault("clear") ? cudaErrorMemoryAllocation
-                                                    : cudaMemsetAsync(d.tail + b0, 0, d.tail_bytes - b0, d.st);
+                                                    : cudaMemsetAsync(d.tail + b0, 0, d.kv_tail_floor - b0, d.st);
                         if (e == cudaSuccess) e = cudaStreamSynchronize(d.st);
                         return e == cudaSuccess;
                     }
@@ -21360,7 +22181,7 @@ struct Model::Impl {
                         const Layer& x = member(l, m);
                         if (x.dev != (int) di) continue;
                         const int keep = tail_keep((size_t) (x.xbase - d.tail), align256(unit(x)), d.tail_step, b0,
-                                                   l.n_slots - l.n_main);
+                                                   l.kv_pv_n - l.n_main);
                         l.pv_n = std::min(l.pv_n, l.n_main + keep);
                     }
                 }
@@ -21371,7 +22192,7 @@ struct Model::Impl {
                 if (l.dev != (int) di || l.mtp || l.n_main >= l.n_slots) continue;
                 const size_t off = (size_t) (l.xbase - d.tail), u = align256(unit(l));
                 int keep = 0;   // (the slots wholly before the buffers)
-                while (l.n_main + keep < l.n_slots && off + (size_t) keep * d.tail_step + u <= b0) ++keep;
+                while (l.n_main + keep < l.kv_pv_n && off + (size_t) keep * d.tail_step + u <= b0) ++keep;
                 l.pv_n = l.n_main + keep;
             }
             lent = true;
@@ -21450,7 +22271,7 @@ struct Model::Impl {
     bool lend_hold(int64_t at, int next_k, int per) {
         if (!lent || lend_held.load(std::memory_order_relaxed)) return false;
         for (const Layer& l : L)
-            if (!l.mtp && l.pv_n < l.n_slots && (l.lay.fmt != gg::kFmtMXFP4 || !l.maddr.empty())) return false;
+            if (!l.mtp && l.pv_n < l.kv_pv_n && (l.lay.fmt != gg::kFmtMXFP4 || !l.maddr.empty())) return false;
         for (size_t di = 0; di < devs.size(); ++di) {   // (the run's work done: nothing writes the buffers now)
             cudaError_t e = cudaSetDevice(devs[di].id);
             if (e == cudaSuccess) e = cudaStreamSynchronize(devs[di].st);
@@ -21466,11 +22287,11 @@ struct Model::Impl {
         held_list.clear();
         bool ok = true;
         for (Layer& l : L) {
-            if (l.mtp || l.pv_n >= l.n_slots) continue;
+            if (l.mtp || l.pv_n >= l.kv_pv_n) continue;
             if (l.lend_mark.size() != (size_t) l.n_exp) l.lend_mark.assign((size_t) l.n_exp, 0);
             for (int e = 0; e < l.n_exp; ++e) {
                 const int sl = l.slot[(size_t) e];
-                if (sl < l.pv_n) continue;   // (in VRAM before the buffers, or the CPU lane's already)
+                if (sl < l.pv_n || sl >= l.kv_pv_n) continue;   // (in VRAM before the buffers, or the CPU lane's already)
                 held_list.push_back({l.il, e, sl});
                 l.lend_mark[(size_t) e] = 1;
                 l.slot[(size_t) e] = -1;
@@ -21540,10 +22361,11 @@ struct Model::Impl {
         };
         std::vector<Job> jobs;
         for (Layer& l : L) {
-            if (l.pv_n < l.n_slots)
+            const int lim = l.kv_pv_n > 0 ? l.kv_pv_n : l.n_slots;
+            if (l.pv_n < lim)
                 for (int e = 0; e < l.n_exp; ++e)
-                    if (l.slot[(size_t) e] >= l.pv_n) jobs.push_back({l.il, e});
-            l.pv_n = l.n_slots;
+                    if (l.slot[(size_t) e] >= l.pv_n && l.slot[(size_t) e] < lim) jobs.push_back({l.il, e});
+            l.pv_n = lim;
         }
         if (jobs.empty()) {
             bool ok = true;
@@ -22201,6 +23023,14 @@ struct Model::Impl {
         if (pos + n > o.max_context) {
             err = "the context is full";
             return false;
+        }
+        if (dyn_kv && !sqs.empty() && sq_bound > 0 &&
+            (!sqs[(size_t) sq_bound].kv_live || pos + n > sqs[(size_t) sq_bound].kv_cap)) {
+            if (lend_held.load(std::memory_order_relaxed) && !borrow_end()) {
+                err = kLendBroken;
+                return false;
+            }
+            if (!ensure_seq_kv(sq_bound, pos + n, err)) return false;
         }
         for (int t = 0; t < n; ++t)
             if (tk[t] < 0 || tk[t] >= g.vocab) {
@@ -22900,6 +23730,7 @@ struct Model::Impl {
             err = "the context is full";
             return false;
         }
+        if (!sqs.empty() && !ensure_seq_kv(sq_bound, pos + T, err)) return false;
         for (int t = 0; t < T; ++t)
             if (tk[t] < 0 || tk[t] >= g.vocab) {
                 err = "token " + std::to_string(tk[t]) + " out of range";
@@ -23584,7 +24415,7 @@ struct Model::Impl {
         if (!sr.remote) return true;
         cudaStream_t s = d.st;
         const int R = l.ratio;
-        const bool with_ik = l.owns_k && l.ik_src >= 0 && srcs[(size_t) l.ik_src].ik[(size_t) l.dev] != nullptr;
+        const bool with_ik = l.owns_k && l.ik_src >= 0 && src_has_ik((size_t) l.ik_src, (size_t) l.dev);
         int j = 0;
         for (int t = 0; t < wp.nrow; ++t) {
             const int64_t p = wp.rpos[t];
@@ -23624,12 +24455,14 @@ struct Model::Impl {
         for (int t = 0; t < wp.nrow; ++t) j += (wp.rpos[t] + 1) / R != wp.rpos[t] / R;
         if (j == 0) return true;
         Xfer x;
-        if (sr.ckv[(size_t) di] != nullptr) {
+        const bool has_ckv = src_has_ckv((size_t) sidx, (size_t) di);
+        const bool has_ik = src_has_ik((size_t) sidx, (size_t) di);
+        if (has_ckv) {
             x.src[x.n] = sr.x_stage;
             x.dst[x.n] = d.mstage;
             x.bytes[x.n++] = (size_t) j * ckv_rb();
         }
-        if (sr.ik[(size_t) di] != nullptr) {
+        if (has_ik) {
             x.src[x.n] = sr.x_stage + x_cap() * ckv_rb();
             x.dst[x.n] = d.mstage + (size_t) kWin * ckv_rb();
             x.bytes[x.n++] = (size_t) j * ik_rb();
@@ -23641,10 +24474,10 @@ struct Model::Impl {
             const int64_t p = wp.rpos[t];
             if ((p + 1) / R == p / R) continue;
             const SeqState& q = sqs[(size_t) wp.rseq[t]];
-            if (sr.ckv[(size_t) di] != nullptr)
+            if (has_ckv)
                 CK(cudaMemcpyAsync(q.ckv[(size_t) sidx][(size_t) di] + (size_t) (p / R) * ckv_rb(),
                                    d.mstage + (size_t) j * ckv_rb(), ckv_rb(), cudaMemcpyDeviceToDevice, s));
-            if (sr.ik[(size_t) di] != nullptr)
+            if (has_ik)
                 CK(cudaMemcpyAsync(q.ik[(size_t) sidx][(size_t) di] + (size_t) (p / R) * ik_rb(),
                                    d.mstage + (size_t) kWin * ckv_rb() + (size_t) j * ik_rb(), ik_rb(),
                                    cudaMemcpyDeviceToDevice, s));
@@ -24521,6 +25354,15 @@ struct Model::Impl {
                 return false;
             }
         }
+        if (dyn_kv) {
+            for (int i = 0; i < n; ++i) {
+                const int sq = sv[i];
+                if (sq > 0 && (!sqs[(size_t) sq].kv_live || seq_pos(sq) + 1 > sqs[(size_t) sq].kv_cap)) {
+                    if (other.live && !pipe_complete(s ^ 1, err)) return false;
+                    if (!ensure_seq_kv(sq, seq_pos(sq) + 1, err)) return false;
+                }
+            }
+        }
         PipeSlot& p = pslot[s];
         seq_park();
         WinPlan& wp = wplan;
@@ -24689,6 +25531,9 @@ struct Model::Impl {
                 return false;
             }
         }
+        if (dyn_kv)
+            for (int i = 0; i < n; ++i)
+                if (!ensure_seq_kv(sv[i], seq_pos(sv[i]) + lens[i], err)) return false;
         seq_park();   // (every conversation's host state in sqs while the rows run)
         WinPlan& wp = wplan;
         wp.nrow = T;
@@ -25075,24 +25920,26 @@ struct Model::Impl {
                     z = l.il;
                     slots += l.n_slots;
                 }
+            const size_t caches_now = d.caches + d.dyn_kv_used;
+            const size_t experts_now = d.experts >= d.dyn_kv_used ? d.experts - d.dyn_kv_used : 0;
             mtp_dense = std::min(mtp_dense, d.weights);
-            mtp_exp = std::min(mtp_exp, d.experts);
+            mtp_exp = std::min(mtp_exp, experts_now);
             const size_t tn = groups[(size_t) d.grp].mem.size();
-            const size_t tp_w = std::min(d.tp_w, d.weights - mtp_dense), tp_kv = tn > 1 ? d.caches / tn * (tn - 1) : 0;
+            const size_t tp_w = std::min(d.tp_w, d.weights - mtp_dense), tp_kv = tn > 1 ? caches_now / tn * (tn - 1) : 0;
             // the vision tower: its room while a picture is read (its lender's part less by as much), else nothing -
             // or the room it keeps for the run (kVisResident)
             const bool vdev = img_tok >= 0 && vt.device() == d.id;
             const size_t vis = !vdev ? 0 : vis_res != nullptr ? vis_acct : vis_room != nullptr ? vt.room_bytes() : 0;
             const size_t v_prompt = vdev && vis_room != nullptr && vis_src == kVisChunk ? std::min(vis, d.prompt) : 0;
-            const size_t v_pool = vdev && vis_room != nullptr && vis_src == kVisTail ? std::min(vis, d.experts - mtp_exp) : 0;
+            const size_t v_pool = vdev && vis_room != nullptr && vis_src == kVisTail ? std::min(vis, experts_now - mtp_exp) : 0;
             char pci[32] = "-";
             if (cudaDeviceGetPCIBusId(pci, sizeof pci, d.id) != cudaSuccess) std::snprintf(pci, sizeof pci, "-");
             std::snprintf(b, sizeof b,
                           "VRAM dev=%d pci=%s total=%zu free=%zu weights=%zu kv=%zu kv_ram=0 act=%zu drafter=%zu window=0 "
                           "pool=%zu helper=%zu tail=0 borrow=0 vision=0 vision_own=%zu prompt=%zu tp=%zu tp_n=%zu slots=%lld ctx=%lld "
                           "layers=%d-%d",
-                          d.id, pci, tot, fr, d.weights - mtp_dense - tp_w, d.caches - tp_kv, d.scratch, mtp_dense + mtp_exp,
-                          d.experts - mtp_exp - v_pool, d.id == helper_id ? helper_bytes : 0, vis, d.prompt - v_prompt,
+                          d.id, pci, tot, fr, d.weights - mtp_dense - tp_w, caches_now - tp_kv, d.scratch, mtp_dense + mtp_exp,
+                          experts_now - mtp_exp - v_pool, d.id == helper_id ? helper_bytes : 0, vis, d.prompt - v_prompt,
                           tp_w + tp_kv, tn, slots,
                           (long long) o.max_context, a, z);
             v.push_back(b);
@@ -25513,6 +26360,21 @@ bool Model::ablating() const {
 int Model::seq_bound() const { return p_->sq_bound; }
 int64_t Model::seq_pos(int s) const { return p_->seq_pos(s); }
 const std::vector<int32_t>& Model::seq_tokens(int s) const { return p_->seq_tokens(s); }
+bool Model::dyn_kv_enabled() const { return p_->dyn_kv; }
+bool Model::seq_has_kv(int seq) const {
+    if (p_->sqs.empty()) return seq == 0;
+    if (seq < 0 || seq >= (int) p_->sqs.size()) return false;
+    return p_->sqs[(size_t) seq].kv_live;
+}
+int64_t Model::seq_kv_cap(int seq) const {
+    if (p_->sqs.empty()) return seq == 0 ? p_->o.max_context : 0;
+    if (seq < 0 || seq >= (int) p_->sqs.size()) return 0;
+    return p_->sqs[(size_t) seq].kv_cap;
+}
+bool Model::ensure_seq_kv(int seq, int64_t min_tokens, std::string& err) {
+    return p_->ensure_seq_kv(seq, min_tokens, err);
+}
+void Model::release_seq_kv(int seq) { p_->release_seq_kv(seq); }
 bool Model::step_multi(const int* seqs, const int* tokens, int n, std::string& err) {
     return p_->step_multi(seqs, tokens, n, err);
 }
